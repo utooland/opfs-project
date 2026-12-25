@@ -23,6 +23,8 @@ pub struct LockPackage {
     pub peer: Option<bool>,
     pub dev: Option<bool>,
     pub optional: Option<bool>,
+    #[serde(default, rename = "devOptional", skip_serializing_if = "Option::is_none")]
+    pub dev_optional: Option<bool>,
     #[serde(rename = "hasInstallScript")]
     pub has_install_script: Option<bool>,
     pub workspaces: Option<Vec<String>>,
@@ -33,6 +35,11 @@ pub struct LockPackage {
 }
 
 impl LockPackage {
+    /// Whether this entry is optional (`optional: true` or `devOptional: true`).
+    pub fn is_optional(&self) -> bool {
+        self.optional == Some(true) || self.dev_optional == Some(true)
+    }
+
     /// Get package name, infer from path if not available.
     ///
     /// Returns `Cow::Borrowed` when possible to avoid heap allocation
