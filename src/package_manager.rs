@@ -256,7 +256,7 @@ fn collect_package_groups(
 
 // ── public entry point ───────────────────────────────────────────────────
 
-/// Install all packages from a lock file into immutable `.pack` V3 archives.
+/// Install all packages from a lock file into immutable `.pack` archives.
 pub(crate) async fn install(
     store: &Store,
     fuse: &FuseFs,
@@ -744,12 +744,12 @@ mod tests {
     #[wasm_bindgen_test]
     fn test_collect_package_groups_and_omit_matrix() {
         let json = r#"{
-            "name": "v3-lock",
+            "name": "pack-lock",
             "version": "1.0.0",
             "lockfileVersion": 3,
             "requires": true,
             "packages": {
-                "": { "name": "v3-lock", "version": "1.0.0" },
+                "": { "name": "pack-lock", "version": "1.0.0" },
                 "node_modules/outer": { "version": "1.0.0", "resolved": "https://r/outer.tgz" },
                 "node_modules/outer/node_modules/inner": { "version": "1.0.0", "resolved": "https://r/inner.tgz" },
                 "node_modules/dev-opt-native": { "version": "1.0.0", "devOptional": true, "os": ["darwin"], "resolved": "https://r/native.tgz" },

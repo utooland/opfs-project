@@ -1,7 +1,7 @@
 //! Pack-mount (`fuse.link`) filesystem layer.
 //!
 //! A `fuse.link` file placed inside `node_modules/<pkg>/` points to an
-//! immutable `.pack` V3 archive in the store. Legacy extracted-directory
+//! immutable `.pack` archive in the store. Legacy extracted-directory
 //! fuse indirection has been retired.
 
 use std::cell::RefCell;
@@ -890,7 +890,7 @@ mod tests {
     async fn test_create_warm_and_invalidate_mutation_kinds() {
         use crate::archive::{PackFile, gzip};
 
-        let base = Path::new("/test_fuse_v3_invalidate");
+        let base = Path::new("/test_fuse_pack_invalidate");
         let _ = tokio_fs_ext::remove_dir_all(base).await;
         let store_root = base.join("stores");
         let pack_path = store_root.join("pkg/-/pkg-1.0.0-abc.pack");
@@ -953,7 +953,7 @@ mod tests {
     async fn test_fuse_link_and_extra_probe_single_flight() {
         use crate::archive::{PackFile, gzip};
 
-        let base = Path::new("/test_fuse_v3_sf");
+        let base = Path::new("/test_fuse_pack_sf");
         let _ = tokio_fs_ext::remove_dir_all(base).await;
         let pack_path = base.join("stores/sf/-/sf-1.0.0-abc.pack");
         let pkg_dst = base.join("node_modules/sf");

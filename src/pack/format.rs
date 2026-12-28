@@ -1,4 +1,4 @@
-//! Pure-Rust binary format codec and tar path helpers for `.pack` V3.
+//! Pure-Rust binary format codec and tar path helpers for `.pack`.
 //!
 //! Compiles and passes `cargo test` natively without a browser/WASM runtime.
 
@@ -9,7 +9,7 @@ use std::path::{Component, Path, PathBuf};
 use crate::path_util::{has_disallowed_tar_prefix, normalize_rel_path};
 
 pub(crate) const PACK_MAGIC: [u8; 4] = *b"OPPK";
-pub(crate) const PACK_VERSION: u32 = 3;
+pub(crate) const PACK_VERSION: u32 = 1;
 pub(crate) const PACK_TRAILER_LEN: u64 = 48;
 #[cfg_attr(
     not(all(target_family = "wasm", target_os = "unknown")),

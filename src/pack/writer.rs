@@ -1,4 +1,4 @@
-//! Single-pass streaming `.pack` V3 writer with atomic temp-file publication,
+//! Single-pass streaming `.pack` writer with atomic temp-file publication,
 //! cached `move()` feature detection, and lock-internal verification fallback.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -335,7 +335,7 @@ async fn cleanup_stale_orphan_tmps(parent: &Path, final_name: &str) {
     }
 }
 
-/// Stream a `.tgz` byte buffer into a `.pack` V3 archive.
+/// Stream a `.tgz` byte buffer into a `.pack` archive.
 pub(crate) async fn stream_tgz_to_pack(
     tgz_bytes: &[u8],
     pack_path: &Path,
@@ -648,15 +648,15 @@ mod tests {
     fn assert_send_sync<T: Send + Sync>() {}
 
     #[wasm_bindgen_test]
-    fn test_pack_v3_types_are_send_sync() {
+    fn test_pack_types_are_send_sync() {
         assert_send_sync::<crate::pack::format::CompactPackIndex>();
         assert_send_sync::<PackCache>();
         assert_send_sync::<crate::OpfsProject>();
     }
 
     #[wasm_bindgen_test]
-    async fn test_small_and_large_pack_v3_and_top_level_dir_fix() {
-        let base = Path::new("/test_pack_v3_roundtrip");
+    async fn test_small_and_large_pack_and_top_level_dir_fix() {
+        let base = Path::new("/test_pack_roundtrip");
         let _ = tokio_fs_ext::remove_dir_all(base).await;
 
         // Small pack with explicit top-level `package/` dir entry (must NOT become phantom dir).
@@ -767,7 +767,7 @@ mod tests {
 
     #[wasm_bindgen_test]
     async fn test_write_pack_in_place_and_reverify_without_mutating_move_support() {
-        let base = Path::new("/test_pack_v3_in_place");
+        let base = Path::new("/test_pack_in_place");
         let _ = tokio_fs_ext::remove_dir_all(base).await;
         let path = base.join("in-place.pack");
         let tgz = gzip(&[PackFile::new(
@@ -792,7 +792,7 @@ mod tests {
 
     #[wasm_bindgen_test]
     async fn test_cold_probe_not_found_does_not_clear_dir_cache() {
-        let base = Path::new("/test_pack_v3_probe_dir_cache");
+        let base = Path::new("/test_pack_probe_dir_cache");
         let _ = tokio_fs_ext::remove_dir_all(base).await;
         let existing = base.join("stores/a/-/a-1.0.0.pack");
         let tgz = gzip(&[PackFile::new("package/a.js", b"ok".to_vec())]).unwrap();
@@ -813,7 +813,7 @@ mod tests {
 
     #[wasm_bindgen_test]
     async fn test_stale_orphan_tmp_cleanup_keeps_fresh_tmp() {
-        let base = Path::new("/test_pack_v3_orphan_tmp");
+        let base = Path::new("/test_pack_orphan_tmp");
         let _ = tokio_fs_ext::remove_dir_all(base).await;
         let final_path = base.join("pkg-1.0.0.pack");
         let fresh_tmp = base.join(".pkg-1.0.0.pack.deadbeef.tmp");
@@ -886,7 +886,7 @@ mod tests {
     async fn test_stream_tgz_gnu_longname_pax_global_symlinks_dups_and_empty() {
         use crate::pack::cache::PackCache;
 
-        let base = Path::new("/test_pack_v3_archive_edge");
+        let base = Path::new("/test_pack_archive_edge");
         let _ = tokio_fs_ext::remove_dir_all(base).await;
 
         // 1. Empty tarball succeeds cleanly.

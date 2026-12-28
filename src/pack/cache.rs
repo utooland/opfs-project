@@ -1,4 +1,4 @@
-//! Two-pool `Send + Sync` `.pack` V3 cache with thread-local `futures::Shared`
+//! Two-pool `Send + Sync` `.pack` cache with thread-local `futures::Shared`
 //! single-flight coalescing and `generation`-guarded writes.
 
 use std::cell::RefCell;
@@ -45,7 +45,7 @@ struct PackCacheInner {
     index_load_count: AtomicUsize,
 }
 
-/// Two-pool byte-budgeted LRU cache for `.pack` V3 indices and small-pack payloads.
+/// Two-pool byte-budgeted LRU cache for `.pack` indices and small-pack payloads.
 pub(crate) struct PackCache {
     inner: Arc<PackCacheInner>,
 }
