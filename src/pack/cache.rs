@@ -17,8 +17,8 @@ use parking_lot::Mutex;
 
 use crate::lru::ByteLru;
 use crate::pack::format::{
-    CompactPackIndex, PACK_TAIL_READ_BYTES, PACK_TRAILER_LEN, PACK_VALIDITY_TAIL_BYTES,
-    decode_compact_index, decode_meta, parse_trailer,
+    CompactPackIndex, PACK_TAIL_READ_BYTES, PACK_TRAILER_LEN, decode_compact_index, decode_meta,
+    parse_trailer,
 };
 use crate::pack::opfs_io::{
     bump_opfs_handle_epoch, open_pack_file_snapshot, read_blob_range_resilient,
@@ -258,7 +258,9 @@ async fn load_index_and_optional_payload(
     Ok((index, small_payload))
 }
 
-/// Lightweight validity check reading only Trailer + Meta (`CRC32` + fingerprint).
+/// Validity check reading Trailer + Meta (`CRC32` + fingerprint) + Index `CRC32`.
+/// Reads up to `PACK_TAIL_READ_BYTES` (32 KiB) in a single Blob slice for typical packs
+/// and streams only the prefix of oversized indices without allocating/decoding them.
 /// Runs in `probe_mode = true` so cold-install `NotFoundError` never evicts dir caches.
 pub(crate) async fn has_valid_pack(pack_path: &Path, expected_fp: &str) -> bool {
     let Ok(file) = open_pack_file_snapshot(pack_path, true).await else {
@@ -270,7 +272,7 @@ pub(crate) async fn has_valid_pack(pack_path: &Path, expected_fp: &str) -> bool 
         return false;
     }
 
-    let tail_start = file_size.saturating_sub(PACK_VALIDITY_TAIL_BYTES);
+    let tail_start = file_size.saturating_sub(PACK_TAIL_READ_BYTES);
     let Ok(tail) = read_blob_range_resilient(pack_path, tail_start, file_size, true).await else {
         return false;
     };
@@ -300,11 +302,39 @@ pub(crate) async fn has_valid_pack(pack_path: &Path, expected_fp: &str) -> bool 
         }
     };
 
-    match meta_result {
-        Ok(fp) => fp.as_ref() == expected_fp,
-        Err(_) => {
-            remove_thread_local_file_cache(pack_path);
-            false
-        }
+    let Ok(fp) = meta_result else {
+        remove_thread_local_file_cache(pack_path);
+        return false;
+    };
+    if fp.as_ref() != expected_fp {
+        return false;
     }
+
+    let index_crc = if bounds.index_offset >= tail_start {
+        let s = (bounds.index_offset - tail_start) as usize;
+        let e = (bounds.meta_offset - tail_start) as usize;
+        crc32fast::hash(&tail[s..e])
+    } else {
+        let mut hasher = crc32fast::Hasher::new();
+        let prefix_end = tail_start.min(bounds.meta_offset);
+        let Ok(head) =
+            read_blob_range_resilient(pack_path, bounds.index_offset, prefix_end, true).await
+        else {
+            remove_thread_local_file_cache(pack_path);
+            return false;
+        };
+        hasher.update(&head);
+        if bounds.meta_offset > tail_start {
+            let overlap_end = (bounds.meta_offset - tail_start) as usize;
+            hasher.update(&tail[..overlap_end]);
+        }
+        hasher.finalize()
+    };
+
+    if index_crc != bounds.index_crc32 {
+        remove_thread_local_file_cache(pack_path);
+        return false;
+    }
+
+    true
 }

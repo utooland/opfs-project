@@ -710,6 +710,16 @@ mod tests {
         assert!(has_valid_pack(&small_path, "fp-s").await);
         assert!(!has_valid_pack(&small_path, "fp-wrong").await);
 
+        // Corrupt a single byte in the index region while keeping trailer & meta intact.
+        let mut raw = tokio_fs_ext::read(&small_path).await.unwrap();
+        let trailer_start = raw.len() - crate::pack::format::PACK_TRAILER_LEN as usize;
+        let bounds =
+            crate::pack::format::parse_trailer(&raw[trailer_start..], raw.len() as u64).unwrap();
+        raw[bounds.index_offset as usize] ^= 0xff;
+        let corrupt_idx_path = base.join("small-corrupt-idx.pack");
+        tokio_fs_ext::write(&corrupt_idx_path, &raw).await.unwrap();
+        assert!(!has_valid_pack(&corrupt_idx_path, "fp-s").await);
+
         let cache = PackCache::new(
             DEFAULT_PACK_INDEX_CACHE_MAX_BYTES,
             DEFAULT_SMALL_PACK_CACHE_MAX_BYTES,

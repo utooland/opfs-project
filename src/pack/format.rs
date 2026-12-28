@@ -6,6 +6,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{self, Error, ErrorKind};
 use std::path::{Component, Path, PathBuf};
 
+use data_encoding::HEXLOWER;
+use sha2::{Digest, Sha256};
+
 use crate::path_util::{has_disallowed_tar_prefix, normalize_rel_path};
 
 pub(crate) const PACK_MAGIC: [u8; 4] = *b"OPPK";
@@ -182,10 +185,12 @@ pub(crate) fn pack_path_for_hash(
 )]
 pub(crate) fn pack_ref_path(store_root: &Path, name: &str, tgz_url: &str) -> PathBuf {
     let stem = pack_stem(tgz_url);
+    let url_digest = Sha256::digest(tgz_url.as_bytes());
+    let url_hash16 = HEXLOWER.encode(&url_digest[..8]);
     store_root
         .join(name)
         .join("-")
-        .join(format!("{stem}.pack.ref"))
+        .join(format!("{stem}-{url_hash16}.pack.ref"))
 }
 
 /// Strip the top-level wrapper segment (e.g. `package/` or `./package/`).
@@ -877,5 +882,23 @@ mod tests {
             normalize_tar_entry_path(Path::new("package/"), true).unwrap(),
             None
         );
+    }
+
+    #[test]
+    fn test_pack_ref_path_hashes_full_url_including_query() {
+        let root = Path::new("/stores");
+        let a = pack_ref_path(root, "pkg", "https://cdn.example.com/pkg-1.0.0.tgz?token=a");
+        let a_again = pack_ref_path(root, "pkg", "https://cdn.example.com/pkg-1.0.0.tgz?token=a");
+        let b = pack_ref_path(root, "pkg", "https://cdn.example.com/pkg-1.0.0.tgz?token=b");
+        let c = pack_ref_path(
+            root,
+            "pkg",
+            "https://other.example.com/pkg-1.0.0.tgz?token=a",
+        );
+
+        assert_eq!(a, a_again);
+        assert_ne!(a, b);
+        assert_ne!(a, c);
+        assert!(a.to_string_lossy().ends_with(".pack.ref"));
     }
 }
