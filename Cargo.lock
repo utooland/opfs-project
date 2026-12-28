@@ -434,6 +434,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "841d1cc9bed7f9236f321df977030373f4a4163ae1a7dbfe1a51a2c1a51d9100"
 
 [[package]]
+name = "hashlink"
+version = "0.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7382cf6263419f2d8df38c55d7da83da5c18aef87fc7a7fc1fb1e344edfe14c1"
+dependencies = [
+ "hashbrown 0.15.5",
+]
+
+[[package]]
 name = "heck"
 version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -924,23 +933,31 @@ dependencies = [
  "anyhow",
  "bytes",
  "console_error_panic_hook",
+ "crc32fast",
  "data-encoding",
  "flate2",
  "futures",
  "futures-util",
+ "hashlink",
+ "js-sys",
  "md-5",
+ "parking_lot",
  "reqwest",
  "serde",
  "serde_json",
  "sha1",
  "sha2",
  "tar",
+ "tokio",
  "tokio-fs-ext",
  "tracing",
  "tracing-subscriber",
  "tracing-web",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
  "wasm-bindgen-test",
  "wasmtimer",
+ "web-sys",
 ]
 
 [[package]]

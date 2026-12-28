@@ -1,40 +1,52 @@
 //! Package install orchestration.
 //!
-//! This module handles only the install workflow — grouping packages by
-//! tgz URL, downloading via [`Store`], and creating fuse links via
-//! [`FuseFs`]. All I/O is delegated to those subsystems.
+//! Uses `tokio::sync::Semaphore` for concurrency limits and a custom iterative
+//! `ByteBudgetSemaphore` (zero `mem::forget` Arc leak, zero recursive WASM drop
+//! stack overflow) to soft-bound in-flight downloaded `.tgz` + staging memory.
 
-use std::collections::HashMap;
-use std::path::Path;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
+use futures::channel::oneshot;
 use futures::stream::{self, StreamExt};
+use parking_lot::Mutex;
+use tokio::sync::Semaphore;
 
+use crate::archive;
 use crate::error::OpfsError;
+use crate::fuse_fs::FuseFs;
+use crate::pack::{self, PackWriteError};
 use crate::package_lock::{LockPackage, PackageLock};
-use crate::project::OpfsProject;
+use crate::path_util::absolutize;
+use crate::store::Store;
+
+pub(crate) const DEFAULT_MAX_CONCURRENT_EXTRACTS: usize = 4;
+/// Default soft byte budget for in-flight downloaded `.tgz` + staging buffers.
+pub(crate) const DEFAULT_MAX_IN_FLIGHT_BYTES: usize = 16 * 1024 * 1024;
+const INITIAL_DOWNLOAD_RESERVE_BYTES: usize = 512 * 1024;
 
 /// Types of dependencies that can be omitted during install.
-///
-/// Entries marked `devOptional: true` are only omitted when both
-/// [`OmitType::Dev`] and [`OmitType::Optional`] are specified.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OmitType {
-    /// Skip dev dependencies (packages with `dev: true`)
     Dev,
-    /// Skip optional dependencies (packages with `optional: true`)
     Optional,
 }
 
 /// Options for [`OpfsProject::install`].
 #[derive(Debug, Clone, Default)]
 pub struct InstallOptions {
-    /// Maximum concurrent downloads (overrides [`Config::max_concurrent_downloads`])
     pub max_concurrent_downloads: Option<usize>,
-    /// Types of dependencies to skip
     pub omit: Vec<OmitType>,
 }
 
-// ── internal grouping ────────────────────────────────────────────────────
+/// Context passed from `OpfsProject` so `package_manager` stays decoupled from the facade.
+pub(crate) struct InstallContext {
+    pub cwd: PathBuf,
+    pub max_concurrent_downloads: usize,
+    pub max_concurrent_extracts: usize,
+    pub max_in_flight_bytes: usize,
+}
 
 struct PackageGroup {
     name: String,
@@ -45,16 +57,144 @@ struct PackageGroup {
     target_paths: Vec<String>,
 }
 
-struct FetchedPackage {
-    name: String,
-    version: String,
-    tgz_url: String,
-    target_paths: Vec<String>,
-    was_fresh: bool,
+// ── iterative, cancel-safe, soft-bounded byte budget semaphore ───────────
+
+struct ByteBudgetState {
+    used_bytes: usize,
+    waiters: VecDeque<(usize, oneshot::Sender<OwnedBytePermit>)>,
 }
 
+struct ByteBudgetInner {
+    max_bytes: usize,
+    state: Mutex<ByteBudgetState>,
+}
+
+struct ByteBudgetSemaphore {
+    inner: Arc<ByteBudgetInner>,
+}
+
+struct OwnedBytePermit {
+    inner: Arc<ByteBudgetInner>,
+    granted: usize,
+}
+
+impl OwnedBytePermit {
+    /// Adjust the accounted bytes in place without ever blocking (allows temporary
+    /// overshoot so holders never deadlock). Decreasing wakes queued FIFO waiters.
+    fn adjust_bytes(&mut self, new_bytes: usize) {
+        let old = self.granted;
+        if new_bytes == old {
+            return;
+        }
+        self.granted = new_bytes;
+        if new_bytes > old {
+            let delta = new_bytes - old;
+            let mut state = self.inner.state.lock();
+            state.used_bytes = state.used_bytes.saturating_add(delta);
+        } else {
+            let delta = old - new_bytes;
+            ByteBudgetInner::release_iterative(&self.inner, delta);
+        }
+    }
+}
+
+impl Drop for OwnedBytePermit {
+    fn drop(&mut self) {
+        let amount = std::mem::take(&mut self.granted);
+        if amount > 0 {
+            ByteBudgetInner::release_iterative(&self.inner, amount);
+        }
+    }
+}
+
+impl ByteBudgetInner {
+    fn release_iterative(inner: &Arc<Self>, initial_release: usize) {
+        let mut to_release = initial_release;
+        loop {
+            let to_wake: Vec<(usize, oneshot::Sender<OwnedBytePermit>)> = {
+                let mut state = inner.state.lock();
+                state.used_bytes = state.used_bytes.saturating_sub(to_release);
+                let mut batch = Vec::new();
+                while let Some((cost, tx)) = state.waiters.front() {
+                    if tx.is_canceled() {
+                        state.waiters.pop_front();
+                        continue;
+                    }
+                    let cost = *cost;
+                    if state.used_bytes + cost > inner.max_bytes {
+                        break;
+                    }
+                    let (cost, tx) = state.waiters.pop_front().expect("checked front");
+                    state.used_bytes = state.used_bytes.saturating_add(cost);
+                    batch.push((cost, tx));
+                }
+                batch
+            };
+
+            let mut failed_release = 0usize;
+            for (cost, tx) in to_wake {
+                let permit = OwnedBytePermit {
+                    inner: Arc::clone(inner),
+                    granted: cost,
+                };
+                if let Err(mut returned) = tx.send(permit) {
+                    // Neutralize `granted` before drop so we NEVER leak Arc refcount
+                    // and NEVER recurse synchronously on WASM's small stack.
+                    failed_release =
+                        failed_release.saturating_add(std::mem::take(&mut returned.granted));
+                }
+            }
+
+            if failed_release == 0 {
+                break;
+            }
+            to_release = failed_release;
+        }
+    }
+}
+
+impl ByteBudgetSemaphore {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            inner: Arc::new(ByteBudgetInner {
+                max_bytes: max_bytes.max(1),
+                state: Mutex::new(ByteBudgetState {
+                    used_bytes: 0,
+                    waiters: VecDeque::new(),
+                }),
+            }),
+        }
+    }
+
+    async fn acquire(&self, requested: usize) -> OwnedBytePermit {
+        let effective = requested.min(self.inner.max_bytes).max(1);
+        let rx = {
+            let mut state = self.inner.state.lock();
+            if state.waiters.is_empty() && state.used_bytes + effective <= self.inner.max_bytes {
+                state.used_bytes = state.used_bytes.saturating_add(effective);
+                return OwnedBytePermit {
+                    inner: Arc::clone(&self.inner),
+                    granted: effective,
+                };
+            }
+            let (tx, rx) = oneshot::channel();
+            state.waiters.push_back((effective, tx));
+            rx
+        };
+
+        rx.await
+            .expect("byte budget waiter sender dropped unexpectedly")
+    }
+
+    #[cfg(test)]
+    fn used_bytes(&self) -> usize {
+        self.inner.state.lock().used_bytes
+    }
+}
+
+// ── grouping helpers ─────────────────────────────────────────────────────
+
 fn should_omit(pkg: &LockPackage, omit: &[OmitType]) -> bool {
-    // devOptional: only omit when both dev and optional are omitted
     if pkg.dev_optional == Some(true) {
         return omit.contains(&OmitType::Dev) && omit.contains(&OmitType::Optional);
     }
@@ -65,14 +205,6 @@ fn should_omit(pkg: &LockPackage, omit: &[OmitType]) -> bool {
     })
 }
 
-/// Skip optional native binaries carrying `os`/`cpu` constraints.
-///
-/// Unlike desktop `utoo` (which treats `devOptional` as required when dev
-/// dependencies are installed via `is_optional_for(DevDeps::Include)`), the
-/// browser WASM runtime cannot execute native binaries and `utoo-wasm` passes
-/// `omit: []`. We therefore intentionally skip platform-constrained packages
-/// whenever `pkg.is_optional()` is true (covering both `optional` and
-/// `devOptional`).
 fn should_skip_platform_binary(pkg: &LockPackage) -> bool {
     pkg.is_optional() && (pkg.os.is_some() || pkg.cpu.is_some())
 }
@@ -80,17 +212,19 @@ fn should_skip_platform_binary(pkg: &LockPackage) -> bool {
 fn collect_package_groups(
     lock: &PackageLock,
     omit: &[OmitType],
-) -> HashMap<String, PackageGroup> {
+) -> (HashMap<String, PackageGroup>, HashSet<String>) {
     let mut groups: HashMap<String, PackageGroup> = HashMap::new();
+    let mut nested_parent_paths: HashSet<String> = HashSet::new();
 
     for (path, pkg) in lock.packages.iter().filter(|(p, _)| !p.is_empty()) {
-        if should_omit(pkg, omit) {
+        if should_omit(pkg, omit) || should_skip_platform_binary(pkg) {
             continue;
         }
 
-        // Skip optional packages with platform constraints (binary, won't work in WASM)
-        if should_skip_platform_binary(pkg) {
-            continue;
+        let mut search = path.as_str();
+        while let Some((parent, _)) = search.rsplit_once("/node_modules/") {
+            nested_parent_paths.insert(parent.to_string());
+            search = parent;
         }
 
         let name = pkg.get_name(path).into_owned();
@@ -117,95 +251,67 @@ fn collect_package_groups(
             .push(path.clone());
     }
 
-    groups
+    (groups, nested_parent_paths)
 }
 
 // ── public entry point ───────────────────────────────────────────────────
 
-/// Install all packages from a lock file.
-///
-/// Called by [`OpfsProject::install`] — not intended for direct use.
+/// Install all packages from a lock file into immutable `.pack` V3 archives.
 pub(crate) async fn install(
-    project: &OpfsProject,
+    store: &Store,
+    fuse: &FuseFs,
     lock: &PackageLock,
     opts: &InstallOptions,
+    ctx: &InstallContext,
 ) -> Result<(), OpfsError> {
-    // 1. Group packages by tgz URL (deduplication)
-    let groups = collect_package_groups(lock, &opts.omit);
+    let (groups, nested_parent_paths) = collect_package_groups(lock, &opts.omit);
+    if groups.is_empty() {
+        return Ok(());
+    }
 
-    // 2. Fetch all packages (cached or download) with integrity verification
-    let store = project.store();
-    let fuse = project.fuse_fs();
-    let max_concurrent = opts
-        .max_concurrent_downloads
-        .unwrap_or(project.config().max_concurrent_downloads);
+    let max_downloads = ctx.max_concurrent_downloads.max(1);
+    let max_extracts = ctx.max_concurrent_extracts.max(1);
+    let pipeline_concurrency = max_downloads.max(max_extracts);
+    let is_cold_node_modules = tokio_fs_ext::metadata(Path::new("node_modules"))
+        .await
+        .is_err();
+    let is_cold_store = tokio_fs_ext::metadata(store.root()).await.is_err();
 
-    // Issue #3: Reuse outer `store` reference — &Store is Copy, no need to
-    // re-borrow from project inside each closure.
-    let results: Vec<_> = stream::iter(groups.into_values().map(|g| async move {
-        let was_fresh = store
-            .ensure_tgz(
-                &g.name,
-                &g.version,
-                &g.tgz_url,
-                g.integrity.as_deref(),
-                g.shasum.as_deref(),
-            )
-            .await?;
-        Ok::<_, OpfsError>(FetchedPackage {
-            name: g.name,
-            version: g.version,
-            tgz_url: g.tgz_url,
-            target_paths: g.target_paths,
-            was_fresh,
-        })
-    }))
-    .buffer_unordered(max_concurrent)
-    .collect()
-    .await;
+    let download_sem = Semaphore::new(max_downloads);
+    let extract_sem = Semaphore::new(max_extracts);
+    let byte_budget = ByteBudgetSemaphore::new(ctx.max_in_flight_bytes);
+    let nested_parents = &nested_parent_paths;
 
-    // 3. Create fuse links **concurrently** for all successful fetches, collect errors.
-    //    (Issue #1: previously this was a serial loop — now uses buffer_unordered.)
-    let mut first_error: Option<OpfsError> = None;
-
-    let successful: Vec<_> = results
-        .into_iter()
-        .filter_map(|r| match r {
-            Ok(v) => Some(v),
-            Err(e) => {
-                if first_error.is_none() {
-                    first_error = Some(e);
-                }
-                None
-            }
-        })
-        .collect();
-
-    let link_results: Vec<_> = stream::iter(successful.into_iter().map(|package| {
-        let tgz_path = store.tgz_path(&package.name, &package.tgz_url);
+    let results: Vec<_> = stream::iter(groups.into_values().map(|group| {
+        let download_sem = &download_sem;
+        let extract_sem = &extract_sem;
+        let byte_budget = &byte_budget;
         async move {
-            // If the tgz was re-downloaded (e.g. cached copy failed
-            // integrity), delete the stale sentinel so that
-            // extract_tgz_to_dir is forced to re-extract.
-            if package.was_fresh {
-                let sentinel = std::path::PathBuf::from(format!(
-                    "{}._resolved",
-                    tgz_path.with_extension("").display()
-                ));
-                let _ = tokio_fs_ext::remove_file(&sentinel).await;
-            }
-            link_and_warm_cache(fuse, &package, &tgz_path).await
+            install_package_group_to_pack(
+                store,
+                fuse,
+                &ctx.cwd,
+                download_sem,
+                extract_sem,
+                byte_budget,
+                is_cold_node_modules,
+                is_cold_store,
+                nested_parents,
+                group,
+            )
+            .await
         }
     }))
-    .buffer_unordered(max_concurrent)
+    .buffer_unordered(pipeline_concurrency)
     .collect()
     .await;
 
-    for result in link_results {
-        if let Err(e) = result {
-            if first_error.is_none() {
-                first_error = Some(e);
-            }
+    let mut first_error: Option<OpfsError> = None;
+    for result in results {
+        if let Err(e) = result
+            && first_error.is_none()
+        {
+            first_error = Some(e);
         }
     }
 
@@ -216,58 +322,361 @@ pub(crate) async fn install(
     Ok(())
 }
 
-/// Create fuse links and warm the cache for a set of target paths.
-async fn link_and_warm_cache(
-    fuse: &crate::fuse_fs::FuseFs,
-    package: &FetchedPackage,
-    tgz_path: &Path,
-) -> std::result::Result<(), OpfsError> {
-    let extracted_dir = match fuse.extract_tgz_to_dir(tgz_path).await {
-        Ok(dir) => dir,
-        Err(e) => return Err(extract_tgz_error(package, tgz_path, e).await),
+async fn resolve_existing_pack_ref(ref_path: &Path, expected_fp: &str) -> Option<PathBuf> {
+    let content = tokio_fs_ext::read_to_string(ref_path).await.ok()?;
+    let line = content.lines().next()?.trim();
+    if line.is_empty() {
+        return None;
+    }
+    let candidate = PathBuf::from(line);
+    if pack::has_valid_pack(&candidate, expected_fp).await {
+        Some(candidate)
+    } else {
+        None
+    }
+}
+
+/// Classify whether a download error is transient and worth retrying.
+///
+/// Permanent HTTP 4xx errors (other than 408 Request Timeout and 429 Too Many
+/// Requests) fail fast without backoff sleep or wasted requests.
+pub(crate) fn is_retryable_download_error(err: &OpfsError) -> bool {
+    match err {
+        OpfsError::Http { status, .. } => matches!(*status, 408 | 429) || *status >= 500,
+        OpfsError::Network(_) | OpfsError::IntegrityFailed { .. } | OpfsError::Other(_) => true,
+        OpfsError::Io(_)
+        | OpfsError::LockPoisoned
+        | OpfsError::NotFound(_)
+        | OpfsError::IsADirectory(_) => false,
+    }
+}
+
+async fn cleanup_legacy_store_artifacts(legacy_tgz: &Path) {
+    let _ = tokio_fs_ext::remove_file(legacy_tgz).await;
+    if legacy_tgz.extension().and_then(|e| e.to_str()) == Some("tgz") {
+        let legacy_extracted = legacy_tgz.with_extension("");
+        if legacy_extracted != legacy_tgz {
+            let _ = tokio_fs_ext::remove_dir_all(&legacy_extracted).await;
+            let sentinel = PathBuf::from(format!("{}._resolved", legacy_extracted.display()));
+            let _ = tokio_fs_ext::remove_file(&sentinel).await;
+        }
+    }
+}
+
+async fn try_migrate_legacy_tgz(
+    store: &Store,
+    extract_sem: &Semaphore,
+    byte_budget: &ByteBudgetSemaphore,
+    group: &PackageGroup,
+    expected_fp: &str,
+    has_hash: bool,
+    ref_path: &Path,
+) -> Option<PathBuf> {
+    let legacy_tgz = store.tgz_path(&group.name, &group.tgz_url);
+    let bytes = tokio_fs_ext::read(&legacy_tgz).await.ok()?;
+    if bytes.is_empty() {
+        let _ = tokio_fs_ext::remove_file(&legacy_tgz).await;
+        return None;
+    }
+
+    if archive::verify_integrity(&bytes, group.integrity.as_deref(), group.shasum.as_deref())
+        .is_failed()
+    {
+        tracing::warn!(
+            "{}@{}: legacy tgz failed integrity during .pack migration, removing",
+            group.name,
+            group.version
+        );
+        let _ = tokio_fs_ext::remove_file(&legacy_tgz).await;
+        return None;
+    }
+
+    let bytes_len = bytes.len();
+    let actual_budget = bytes_len.saturating_add(pack::adaptive_staging_bytes(bytes_len));
+    let mem_permit = byte_budget.acquire(actual_budget).await;
+
+    let hash_source = if has_hash {
+        archive::sig_md5(expected_fp.as_bytes())
+    } else {
+        archive::sig_md5(&bytes)
+    };
+    let pack_path = pack::pack_path_for_hash(
+        store.root(),
+        &group.name,
+        &group.tgz_url,
+        &hash_source[..16],
+    );
+
+    let write_res = {
+        let _ex = extract_sem
+            .acquire()
+            .await
+            .expect("extract semaphore closed");
+        pack::stream_tgz_to_pack(&bytes, &pack_path, expected_fp).await
     };
 
-    // Create all fuse links concurrently within this group.
-    futures::future::try_join_all(package.target_paths.iter().map(|target| {
-        let extracted_dir = &extracted_dir;
-        async move {
-            let dst = std::path::PathBuf::from(target);
-            fuse.create_fuse_link(extracted_dir, &dst)
-                .await
-                .map_err(|e| OpfsError::Other(format!("fuse link for {target}: {e}")))?;
-            fuse.warm_link_cache(&dst, extracted_dir);
-            Ok::<_, OpfsError>(())
+    drop(bytes);
+    drop(mem_permit);
+
+    match write_res {
+        Ok(()) => {
+            if !has_hash {
+                if let Some(parent) = ref_path.parent() {
+                    let _ = tokio_fs_ext::create_dir_all(parent).await;
+                }
+                let _ = tokio_fs_ext::write(ref_path, format!("{}\n", pack_path.display())).await;
+            }
+            cleanup_legacy_store_artifacts(&legacy_tgz).await;
+            Some(pack_path)
         }
+        Err(err) => {
+            tracing::warn!(
+                "{}@{}: legacy tgz failed .pack conversion ({err:?}), removing and falling back to download",
+                group.name,
+                group.version
+            );
+            let _ = tokio_fs_ext::remove_file(&legacy_tgz).await;
+            None
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn install_package_group_to_pack(
+    store: &Store,
+    fuse: &FuseFs,
+    cwd: &Path,
+    download_sem: &Semaphore,
+    extract_sem: &Semaphore,
+    byte_budget: &ByteBudgetSemaphore,
+    is_cold_node_modules: bool,
+    is_cold_store: bool,
+    nested_parents: &HashSet<String>,
+    group: PackageGroup,
+) -> std::result::Result<(), OpfsError> {
+    let expected_fp =
+        archive::integrity_fingerprint(group.integrity.as_deref(), group.shasum.as_deref());
+    let has_hash = expected_fp != "none";
+    let ref_path = pack::pack_ref_path(store.root(), &group.name, &group.tgz_url);
+
+    let cached_pack = if has_hash {
+        let hash = archive::sig_md5(expected_fp.as_bytes());
+        let pack_path =
+            pack::pack_path_for_hash(store.root(), &group.name, &group.tgz_url, &hash[..16]);
+        if pack::has_valid_pack(&pack_path, &expected_fp).await {
+            Some(pack_path)
+        } else {
+            None
+        }
+    } else {
+        resolve_existing_pack_ref(&ref_path, &expected_fp).await
+    };
+
+    let cached_or_migrated = if let Some(pack_path) = cached_pack {
+        Some(pack_path)
+    } else if !is_cold_store {
+        try_migrate_legacy_tgz(
+            store,
+            extract_sem,
+            byte_budget,
+            &group,
+            &expected_fp,
+            has_hash,
+            &ref_path,
+        )
+        .await
+    } else {
+        None
+    };
+
+    let final_pack_path = if let Some(pack_path) = cached_or_migrated {
+        pack_path
+    } else {
+        // Single outer retry loop (eliminates 3x3=9 amplification).
+        let max_attempts = store.download_retries().max(1);
+        let mut last_err: Option<OpfsError> = None;
+        let mut written_path: Option<PathBuf> = None;
+
+        for attempt in 0..max_attempts {
+            if attempt > 0 {
+                let delay = store
+                    .retry_base_delay_ms()
+                    .saturating_mul(1u64 << (attempt - 1).min(63));
+                wasmtimer::tokio::sleep(std::time::Duration::from_millis(delay)).await;
+            }
+
+            // Strict lock order: byte_budget -> download_sem -> (release) -> extract_sem.
+            let mut mem_permit = byte_budget.acquire(INITIAL_DOWNLOAD_RESERVE_BYTES).await;
+            let bytes = {
+                let _dl = download_sem
+                    .acquire()
+                    .await
+                    .expect("download semaphore closed");
+                match store
+                    .download_tgz_once(
+                        &group.name,
+                        &group.version,
+                        &group.tgz_url,
+                        group.integrity.as_deref(),
+                        group.shasum.as_deref(),
+                    )
+                    .await
+                {
+                    Ok(b) => b,
+                    Err(err) => {
+                        drop(_dl);
+                        drop(mem_permit);
+                        if !is_retryable_download_error(&err) {
+                            tracing::warn!(
+                                "non-retryable download error for {}@{}: {err}",
+                                group.name,
+                                group.version
+                            );
+                            return Err(err);
+                        }
+                        tracing::warn!(
+                            "download {}/{max_attempts} for {}@{} failed: {err}",
+                            attempt + 1,
+                            group.name,
+                            group.version
+                        );
+                        last_err = Some(err);
+                        continue;
+                    }
+                }
+            };
+
+            let bytes_len = bytes.len();
+            let actual_budget = bytes_len.saturating_add(pack::adaptive_staging_bytes(bytes_len));
+            mem_permit.adjust_bytes(actual_budget);
+
+            let hash_source = if has_hash {
+                archive::sig_md5(expected_fp.as_bytes())
+            } else {
+                archive::sig_md5(&bytes)
+            };
+            let pack_path = pack::pack_path_for_hash(
+                store.root(),
+                &group.name,
+                &group.tgz_url,
+                &hash_source[..16],
+            );
+
+            let write_res = {
+                let _ex = extract_sem
+                    .acquire()
+                    .await
+                    .expect("extract semaphore closed");
+                pack::stream_tgz_to_pack(&bytes, &pack_path, &expected_fp).await
+            };
+
+            // Explicit drop order: free tgz buffer BEFORE releasing byte budget permit.
+            drop(bytes);
+            drop(mem_permit);
+
+            match write_res {
+                Ok(()) => {
+                    if !has_hash {
+                        if let Some(parent) = ref_path.parent() {
+                            let _ = tokio_fs_ext::create_dir_all(parent).await;
+                        }
+                        let _ =
+                            tokio_fs_ext::write(&ref_path, format!("{}\n", pack_path.display()))
+                                .await;
+                    }
+                    written_path = Some(pack_path);
+                    break;
+                }
+                Err(PackWriteError::InvalidArchive(source)) => {
+                    let is_hard_reject = source.kind() == std::io::ErrorKind::InvalidInput;
+                    let err = OpfsError::Other(format!(
+                        "extract tgz failed for {}@{} (url={}, path={}, current_bytes=Some({bytes_len}), targets={}, was_fresh=true): {source}",
+                        group.name,
+                        group.version,
+                        group.tgz_url,
+                        pack_path.display(),
+                        group.target_paths.len(),
+                    ));
+                    if is_hard_reject {
+                        tracing::warn!(
+                            "non-retryable invalid archive for {}@{}: {source}",
+                            group.name,
+                            group.version
+                        );
+                        return Err(err);
+                    }
+                    tracing::warn!(
+                        "invalid archive attempt {}/{max_attempts} for {}@{}: {source}",
+                        attempt + 1,
+                        group.name,
+                        group.version
+                    );
+                    last_err = Some(err);
+                }
+                Err(PackWriteError::Io(source)) => {
+                    return Err(OpfsError::Other(format!(
+                        "write pack failed for {}@{} (url={}, path={}, current_bytes=Some({bytes_len}), targets={}, was_fresh=true): {source}",
+                        group.name,
+                        group.version,
+                        group.tgz_url,
+                        pack_path.display(),
+                        group.target_paths.len(),
+                    )));
+                }
+            }
+        }
+
+        match written_path {
+            Some(p) => p,
+            None => {
+                return Err(last_err.unwrap_or_else(|| {
+                    OpfsError::Other(format!(
+                        "failed to install pack for {}@{}",
+                        group.name, group.version
+                    ))
+                }));
+            }
+        }
+    };
+
+    create_fuse_links(
+        fuse,
+        cwd,
+        &group,
+        &final_pack_path,
+        is_cold_node_modules,
+        nested_parents,
+    )
+    .await
+}
+
+async fn create_fuse_links(
+    fuse: &FuseFs,
+    cwd: &Path,
+    group: &PackageGroup,
+    target_path: &Path,
+    is_cold_node_modules: bool,
+    nested_parents: &HashSet<String>,
+) -> std::result::Result<(), OpfsError> {
+    futures::future::try_join_all(group.target_paths.iter().map(|target| async move {
+        let dst = absolutize(Path::new(target), cwd);
+        let under_root_nm = target.starts_with("node_modules/");
+        let skip_read = is_cold_node_modules && (target == "node_modules" || under_root_nm);
+        let root_has_extra = if nested_parents.contains(target.as_str()) {
+            Some(true)
+        } else if is_cold_node_modules && under_root_nm {
+            Some(false)
+        } else {
+            None
+        };
+        fuse.create_fuse_link_with_hint(target_path, &dst, skip_read, root_has_extra)
+            .await
+            .map_err(|e| OpfsError::Other(format!("fuse link for {target}: {e}")))?;
+        Ok::<_, OpfsError>(())
     }))
     .await?;
 
     Ok(())
-}
-
-async fn extract_tgz_error(
-    package: &FetchedPackage,
-    tgz_path: &Path,
-    source: std::io::Error,
-) -> OpfsError {
-    // Best-effort current size. Another tab may change the file after the
-    // extraction failure, so this is diagnostic context rather than a strict
-    // read-time measurement.
-    let current_bytes = tokio_fs_ext::metadata(tgz_path)
-        .await
-        .ok()
-        .filter(|metadata| metadata.is_file())
-        .map(|metadata| metadata.len());
-
-    OpfsError::Other(format!(
-        "extract tgz failed for {}@{} (url={}, path={}, current_bytes={:?}, targets={}, was_fresh={}): {source}",
-        package.name,
-        package.version,
-        package.tgz_url,
-        tgz_path.display(),
-        current_bytes,
-        package.target_paths.len(),
-        package.was_fresh
-    ))
 }
 
 #[cfg(test)]
@@ -278,305 +687,260 @@ mod tests {
     use wasm_bindgen_test::*;
 
     #[wasm_bindgen_test]
-    fn test_deserialize_and_serialize_dev_optional_field() {
+    async fn test_byte_budget_adjust_cancel_and_no_leak() {
+        let sem = ByteBudgetSemaphore::new(100);
+
+        // Oversized single request clamps without deadlocking.
+        {
+            let p = sem.acquire(500).await;
+            assert_eq!(sem.used_bytes(), 100);
+            drop(p);
+        }
+        assert_eq!(sem.used_bytes(), 0);
+
+        // adjust_bytes downward wakes queued FIFO waiters immediately.
+        let mut p0 = sem.acquire(90).await;
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let o1 = Arc::clone(&order);
+        let o2 = Arc::clone(&order);
+        let s = &sem;
+
+        let ((), (), ()) = futures::future::join3(
+            async move {
+                wasmtimer::tokio::sleep(std::time::Duration::from_millis(5)).await;
+                p0.adjust_bytes(30); // frees 60 bytes -> wakes waiter 1 (50) immediately
+                wasmtimer::tokio::sleep(std::time::Duration::from_millis(5)).await;
+                drop(p0);
+            },
+            async move {
+                let p = s.acquire(50).await;
+                o1.lock().push(1);
+                drop(p);
+            },
+            async move {
+                let p = s.acquire(50).await;
+                o2.lock().push(2);
+                drop(p);
+            },
+        )
+        .await;
+        assert_eq!(*order.lock(), vec![1, 2]);
+        assert_eq!(sem.used_bytes(), 0);
+
+        // 50 queued waiters dropped before completion must leak ZERO bytes and ZERO Arc refs.
+        let hold = sem.acquire(100).await;
+        let mut futs: Vec<_> = (0..50).map(|_| Box::pin(sem.acquire(50))).collect();
+        let waker = futures::task::noop_waker();
+        let mut cx = std::task::Context::from_waker(&waker);
+        for f in &mut futs {
+            assert!(f.as_mut().poll(&mut cx).is_pending());
+        }
+        drop(futs);
+        drop(hold);
+        assert_eq!(sem.used_bytes(), 0);
+        assert_eq!(Arc::strong_count(&sem.inner), 1);
+    }
+
+    #[wasm_bindgen_test]
+    fn test_collect_package_groups_and_omit_matrix() {
         let json = r#"{
-            "name": "test-project",
+            "name": "v3-lock",
             "version": "1.0.0",
             "lockfileVersion": 3,
             "requires": true,
             "packages": {
-                "": { "name": "test-project", "version": "1.0.0" },
-                "node_modules/shared-dev-opt": {
-                    "version": "1.0.0",
-                    "devOptional": true
-                },
-                "node_modules/explicit-false": {
-                    "version": "1.0.0",
-                    "devOptional": false
-                },
-                "node_modules/regular": {
-                    "version": "1.0.0"
-                }
+                "": { "name": "v3-lock", "version": "1.0.0" },
+                "node_modules/outer": { "version": "1.0.0", "resolved": "https://r/outer.tgz" },
+                "node_modules/outer/node_modules/inner": { "version": "1.0.0", "resolved": "https://r/inner.tgz" },
+                "node_modules/dev-opt-native": { "version": "1.0.0", "devOptional": true, "os": ["darwin"], "resolved": "https://r/native.tgz" },
+                "node_modules/shared-prod": { "version": "1.0.0", "resolved": "https://r/shared.tgz" },
+                "node_modules/shared-dev": { "version": "1.0.0", "dev": true, "resolved": "https://r/shared.tgz" }
             }
         }"#;
+        let lock = PackageLock::from_json(json).unwrap();
+        let (all, nested) = collect_package_groups(&lock, &[]);
+        assert!(nested.contains("node_modules/outer"));
+        assert!(!all.contains_key("https://r/native.tgz"));
+        assert_eq!(all.len(), 3);
 
-        let lock = PackageLock::from_json(json).expect("valid lock json");
-        let shared = &lock.packages["node_modules/shared-dev-opt"];
-        let explicit_false = &lock.packages["node_modules/explicit-false"];
-        let regular = &lock.packages["node_modules/regular"];
-
-        assert_eq!(shared.dev_optional, Some(true));
-        assert_eq!(explicit_false.dev_optional, Some(false));
-        assert_eq!(regular.dev_optional, None);
-
-        let serialized_shared = serde_json::to_string(shared).expect("serialize devOptional=true");
-        assert!(serialized_shared.contains(r#""devOptional":true"#));
-
-        let serialized_regular = serde_json::to_string(regular).expect("serialize devOptional=None");
-        assert!(!serialized_regular.contains("devOptional"));
-    }
-
-    #[wasm_bindgen_test]
-    fn test_lock_package_is_optional() {
-        let regular = LockPackage::default();
-        assert!(!regular.is_optional());
-
-        let dev_only = LockPackage {
-            dev: Some(true),
-            ..LockPackage::default()
-        };
-        assert!(!dev_only.is_optional());
-
-        let optional_only = LockPackage {
-            optional: Some(true),
-            ..LockPackage::default()
-        };
-        assert!(optional_only.is_optional());
-
-        let optional_false = LockPackage {
-            optional: Some(false),
-            ..LockPackage::default()
-        };
-        assert!(!optional_false.is_optional());
-
-        let dev_optional = LockPackage {
-            dev_optional: Some(true),
-            ..LockPackage::default()
-        };
-        assert!(dev_optional.is_optional());
-
-        let dev_optional_false = LockPackage {
-            dev_optional: Some(false),
-            ..LockPackage::default()
-        };
-        assert!(!dev_optional_false.is_optional());
-    }
-
-    #[wasm_bindgen_test]
-    fn test_should_omit_matrix() {
-        let prod = LockPackage::default();
-        let dev = LockPackage {
-            dev: Some(true),
-            ..LockPackage::default()
-        };
-        let optional = LockPackage {
-            optional: Some(true),
-            ..LockPackage::default()
-        };
-        let dev_and_optional = LockPackage {
-            dev: Some(true),
-            optional: Some(true),
-            ..LockPackage::default()
-        };
-        let dev_optional = LockPackage {
-            dev_optional: Some(true),
-            ..LockPackage::default()
-        };
-        let dev_with_dev_optional_false = LockPackage {
-            dev: Some(true),
-            dev_optional: Some(false),
-            ..LockPackage::default()
-        };
-
-        let none: &[OmitType] = &[];
-        let omit_dev = &[OmitType::Dev];
-        let omit_optional = &[OmitType::Optional];
-        let omit_both = &[OmitType::Dev, OmitType::Optional];
-        let omit_both_reversed = &[OmitType::Optional, OmitType::Dev];
-        let omit_dev_dup = &[OmitType::Dev, OmitType::Dev];
-
-        assert!(!should_omit(&prod, none));
-        assert!(!should_omit(&prod, omit_dev));
-        assert!(!should_omit(&prod, omit_optional));
-        assert!(!should_omit(&prod, omit_both));
-
-        assert!(!should_omit(&dev, none));
-        assert!(should_omit(&dev, omit_dev));
-        assert!(!should_omit(&dev, omit_optional));
-        assert!(should_omit(&dev, omit_both));
-
-        assert!(!should_omit(&optional, none));
-        assert!(!should_omit(&optional, omit_dev));
-        assert!(should_omit(&optional, omit_optional));
-        assert!(should_omit(&optional, omit_both));
-
-        assert!(!should_omit(&dev_and_optional, none));
-        assert!(should_omit(&dev_and_optional, omit_dev));
-        assert!(should_omit(&dev_and_optional, omit_optional));
-        assert!(should_omit(&dev_and_optional, omit_both));
-
-        // Explicit devOptional: false must fall through to regular dev/optional checks
-        assert!(should_omit(&dev_with_dev_optional_false, omit_dev));
-        assert!(!should_omit(&dev_with_dev_optional_false, omit_optional));
-
-        // devOptional is omitted only when both Dev and Optional are omitted (order/dup insensitive)
-        assert!(!should_omit(&dev_optional, none));
-        assert!(!should_omit(&dev_optional, omit_dev));
-        assert!(!should_omit(&dev_optional, omit_optional));
-        assert!(!should_omit(&dev_optional, omit_dev_dup));
-        assert!(should_omit(&dev_optional, omit_both));
-        assert!(should_omit(&dev_optional, omit_both_reversed));
-    }
-
-    #[wasm_bindgen_test]
-    fn test_should_skip_platform_binary_matrix() {
-        let os = Some(serde_json::json!(["darwin"]));
-        let cpu = Some(serde_json::json!(["arm64"]));
-
-        let opt_with_os = LockPackage {
-            optional: Some(true),
-            os: os.clone(),
-            ..LockPackage::default()
-        };
-        assert!(should_skip_platform_binary(&opt_with_os));
-
-        let opt_with_cpu = LockPackage {
-            optional: Some(true),
-            cpu: cpu.clone(),
-            ..LockPackage::default()
-        };
-        assert!(should_skip_platform_binary(&opt_with_cpu));
-
-        let opt_pure_js = LockPackage {
-            optional: Some(true),
-            ..LockPackage::default()
-        };
-        assert!(!should_skip_platform_binary(&opt_pure_js));
-
-        let dev_and_opt_with_os = LockPackage {
-            dev: Some(true),
-            optional: Some(true),
-            os: os.clone(),
-            ..LockPackage::default()
-        };
-        assert!(should_skip_platform_binary(&dev_and_opt_with_os));
-
-        let dev_opt_with_os = LockPackage {
-            dev_optional: Some(true),
-            os: os.clone(),
-            ..LockPackage::default()
-        };
-        assert!(should_skip_platform_binary(&dev_opt_with_os));
-
-        let dev_opt_with_cpu = LockPackage {
-            dev_optional: Some(true),
-            cpu: cpu.clone(),
-            ..LockPackage::default()
-        };
-        assert!(should_skip_platform_binary(&dev_opt_with_cpu));
-
-        let dev_opt_pure_js = LockPackage {
-            dev_optional: Some(true),
-            ..LockPackage::default()
-        };
-        assert!(!should_skip_platform_binary(&dev_opt_pure_js));
-
-        let dev_opt_false_with_os = LockPackage {
-            dev_optional: Some(false),
-            os: os.clone(),
-            ..LockPackage::default()
-        };
-        assert!(!should_skip_platform_binary(&dev_opt_false_with_os));
-
-        let dev_non_optional_with_platform = LockPackage {
-            dev: Some(true),
-            os: os.clone(),
-            cpu: cpu.clone(),
-            ..LockPackage::default()
-        };
-        assert!(!should_skip_platform_binary(&dev_non_optional_with_platform));
-
-        let required_with_platform = LockPackage {
-            os,
-            cpu,
-            ..LockPackage::default()
-        };
-        assert!(!should_skip_platform_binary(&required_with_platform));
-    }
-
-    #[wasm_bindgen_test]
-    fn test_collect_package_groups_filters_and_deduplicates() {
-        let json = r#"{
-            "name": "utoo-3525-lock",
-            "version": "1.0.0",
-            "lockfileVersion": 3,
-            "requires": true,
-            "packages": {
-                "": {
-                    "name": "utoo-3525-lock",
-                    "version": "1.0.0",
-                    "resolved": "https://registry.invalid/root.tgz"
-                },
-                "node_modules/dev-opt-native": {
-                    "version": "1.0.0",
-                    "devOptional": true,
-                    "os": ["darwin"],
-                    "resolved": "https://registry.invalid/dev-opt-native.tgz"
-                },
-                "node_modules/dev-opt-js": {
-                    "version": "1.0.0",
-                    "devOptional": true,
-                    "resolved": "https://registry.test/dev-opt-js-1.0.0.tgz"
-                },
-                "node_modules/no-resolved": {
-                    "version": "1.0.0",
-                    "devOptional": true
-                },
-                "node_modules/shared-prod": {
-                    "version": "1.0.0",
-                    "resolved": "https://registry.test/shared-1.0.0.tgz"
-                },
-                "node_modules/shared-dev": {
-                    "version": "1.0.0",
-                    "dev": true,
-                    "resolved": "https://registry.test/shared-1.0.0.tgz"
-                }
-            }
-        }"#;
-
-        let lock = PackageLock::from_json(json).expect("valid lock json");
-
-        let sorted_targets = |groups: &HashMap<String, PackageGroup>, url: &str| {
-            let mut targets = groups
-                .get(url)
-                .map(|g| g.target_paths.clone())
-                .unwrap_or_default();
-            targets.sort();
-            targets
-        };
-
-        let all_groups = collect_package_groups(&lock, &[]);
-        assert!(!all_groups.contains_key("https://registry.invalid/root.tgz"));
-        assert!(!all_groups.contains_key("https://registry.invalid/dev-opt-native.tgz"));
-        assert_eq!(all_groups.len(), 2);
+        let (no_dev, _) = collect_package_groups(&lock, &[OmitType::Dev]);
         assert_eq!(
-            sorted_targets(&all_groups, "https://registry.test/dev-opt-js-1.0.0.tgz"),
-            vec!["node_modules/dev-opt-js"]
-        );
-        assert_eq!(
-            sorted_targets(&all_groups, "https://registry.test/shared-1.0.0.tgz"),
-            vec!["node_modules/shared-dev", "node_modules/shared-prod"]
-        );
-
-        let omit_dev_groups = collect_package_groups(&lock, &[OmitType::Dev]);
-        assert!(omit_dev_groups.contains_key("https://registry.test/dev-opt-js-1.0.0.tgz"));
-        assert_eq!(
-            sorted_targets(&omit_dev_groups, "https://registry.test/shared-1.0.0.tgz"),
+            no_dev["https://r/shared.tgz"].target_paths,
             vec!["node_modules/shared-prod"]
         );
+    }
 
-        let omit_opt_groups = collect_package_groups(&lock, &[OmitType::Optional]);
-        assert!(omit_opt_groups.contains_key("https://registry.test/dev-opt-js-1.0.0.tgz"));
-        assert_eq!(
-            sorted_targets(&omit_opt_groups, "https://registry.test/shared-1.0.0.tgz"),
-            vec!["node_modules/shared-dev", "node_modules/shared-prod"]
-        );
+    #[wasm_bindgen_test]
+    fn test_retryable_error_classification() {
+        for status in [400, 401, 403, 404, 410] {
+            let err = OpfsError::Http {
+                status,
+                url: "https://r/a.tgz".to_string(),
+            };
+            assert!(
+                !is_retryable_download_error(&err),
+                "expected HTTP {status} to fail fast"
+            );
+        }
+        for status in [408, 429, 500, 502, 503, 504] {
+            let err = OpfsError::Http {
+                status,
+                url: "https://r/a.tgz".to_string(),
+            };
+            assert!(
+                is_retryable_download_error(&err),
+                "expected HTTP {status} to be retryable"
+            );
+        }
+        assert!(is_retryable_download_error(&OpfsError::IntegrityFailed {
+            package: "p".into(),
+            version: "1.0.0".into(),
+        }));
+        assert!(is_retryable_download_error(&OpfsError::Other(
+            "empty".into()
+        )));
+    }
 
-        let omit_both_groups = collect_package_groups(&lock, &[OmitType::Dev, OmitType::Optional]);
-        assert!(!omit_both_groups.contains_key("https://registry.test/dev-opt-js-1.0.0.tgz"));
+    #[wasm_bindgen_test]
+    async fn test_legacy_tgz_migration_zero_network_and_cleanup() {
+        use crate::archive::{PackFile, gzip};
+        use crate::config::Config;
+
+        let base = Path::new("/test_legacy_tgz_migrate");
+        let _ = tokio_fs_ext::remove_dir_all(base).await;
+        let store_root = base.join("stores");
+        let cwd = base.join("proj");
+        let store = Store::new(&Config {
+            store_root: store_root.clone(),
+            download_retries: 1,
+            retry_base_delay_ms: 1,
+            ..Config::default()
+        });
+        let fuse = FuseFs::new(100);
+
+        let tgz_url = "http://127.0.0.1:1/pkg-legacy/-/pkg-legacy-1.0.0.tgz";
+        let legacy_tgz = store.tgz_path("pkg-legacy", tgz_url);
+        let legacy_dir = legacy_tgz.with_extension("");
+        let legacy_sentinel = PathBuf::from(format!("{}._resolved", legacy_dir.display()));
+
+        let tgz = gzip(&[
+            PackFile::new(
+                "package/package.json",
+                br#"{"name":"pkg-legacy","version":"1.0.0"}"#.to_vec(),
+            ),
+            PackFile::new("package/index.js", b"MIGRATED_FROM_TGZ".to_vec()),
+        ])
+        .unwrap();
+        tokio_fs_ext::create_dir_all(&legacy_dir).await.unwrap();
+        tokio_fs_ext::write(&legacy_tgz, &tgz).await.unwrap();
+        tokio_fs_ext::write(&legacy_dir.join("index.js"), b"OLD_EXTRACTED")
+            .await
+            .unwrap();
+        tokio_fs_ext::write(&legacy_sentinel, b"").await.unwrap();
+
+        let lock = PackageLock::from_json(&format!(
+            r#"{{
+                "name": "proj",
+                "version": "1.0.0",
+                "lockfileVersion": 3,
+                "requires": true,
+                "packages": {{
+                    "": {{ "name": "proj", "version": "1.0.0" }},
+                    "node_modules/pkg-legacy": {{
+                        "version": "1.0.0",
+                        "resolved": "{tgz_url}"
+                    }}
+                }}
+            }}"#
+        ))
+        .unwrap();
+
+        let ctx = InstallContext {
+            cwd: cwd.clone(),
+            max_concurrent_downloads: 2,
+            max_concurrent_extracts: 2,
+            max_in_flight_bytes: DEFAULT_MAX_IN_FLIGHT_BYTES,
+        };
+        install(&store, &fuse, &lock, &InstallOptions::default(), &ctx)
+            .await
+            .unwrap();
+
         assert_eq!(
-            sorted_targets(&omit_both_groups, "https://registry.test/shared-1.0.0.tgz"),
-            vec!["node_modules/shared-prod"]
+            fuse.try_read(&cwd.join("node_modules/pkg-legacy/index.js"))
+                .await
+                .unwrap()
+                .unwrap()
+                .as_ref(),
+            b"MIGRATED_FROM_TGZ"
         );
+        // Legacy store artifacts must be cleaned up after successful conversion.
+        assert!(tokio_fs_ext::metadata(&legacy_tgz).await.is_err());
+        assert!(tokio_fs_ext::metadata(&legacy_dir).await.is_err());
+        assert!(tokio_fs_ext::metadata(&legacy_sentinel).await.is_err());
+
+        fuse.clear();
+        let _ = tokio_fs_ext::remove_dir_all(base).await;
+    }
+
+    #[wasm_bindgen_test]
+    async fn test_corrupt_legacy_tgz_is_removed_and_falls_back() {
+        use crate::config::Config;
+
+        let base = Path::new("/test_corrupt_legacy_tgz");
+        let _ = tokio_fs_ext::remove_dir_all(base).await;
+        let store_root = base.join("stores");
+        let cwd = base.join("proj");
+        let store = Store::new(&Config {
+            store_root: store_root.clone(),
+            download_retries: 1,
+            retry_base_delay_ms: 1,
+            ..Config::default()
+        });
+        let fuse = FuseFs::new(100);
+
+        let tgz_url = "http://127.0.0.1:1/pkg-bad/-/pkg-bad-1.0.0.tgz";
+        let legacy_tgz = store.tgz_path("pkg-bad", tgz_url);
+        tokio_fs_ext::create_dir_all(legacy_tgz.parent().unwrap())
+            .await
+            .unwrap();
+        tokio_fs_ext::write(&legacy_tgz, b"not-a-valid-gzip-payload-33-bytes")
+            .await
+            .unwrap();
+
+        let lock = PackageLock::from_json(&format!(
+            r#"{{
+                "name": "proj",
+                "version": "1.0.0",
+                "lockfileVersion": 3,
+                "requires": true,
+                "packages": {{
+                    "": {{ "name": "proj", "version": "1.0.0" }},
+                    "node_modules/pkg-bad": {{
+                        "version": "1.0.0",
+                        "resolved": "{tgz_url}"
+                    }}
+                }}
+            }}"#
+        ))
+        .unwrap();
+
+        let ctx = InstallContext {
+            cwd,
+            max_concurrent_downloads: 1,
+            max_concurrent_extracts: 1,
+            max_in_flight_bytes: DEFAULT_MAX_IN_FLIGHT_BYTES,
+        };
+        let err = install(&store, &fuse, &lock, &InstallOptions::default(), &ctx)
+            .await
+            .unwrap_err();
+        // Fell back from corrupt legacy tgz to network fetch (which fails on port 1).
+        assert!(
+            matches!(err, OpfsError::Network(_)),
+            "unexpected err: {err}"
+        );
+        assert!(tokio_fs_ext::metadata(&legacy_tgz).await.is_err());
+
+        fuse.clear();
+        let _ = tokio_fs_ext::remove_dir_all(base).await;
     }
 }

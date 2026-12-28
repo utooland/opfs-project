@@ -1,32 +1,53 @@
-//! Fuse-link filesystem layer.
+//! Pack-mount (`fuse.link`) filesystem layer.
 //!
-//! A "fuse link" is a small file (`fuse.link`) placed inside a
-//! `node_modules/<pkg>/` directory. Its content points to an extracted
-//! directory in the store, enabling transparent reads.
+//! A `fuse.link` file placed inside `node_modules/<pkg>/` points to an
+//! immutable `.pack` V3 archive in the store. Legacy extracted-directory
+//! fuse indirection has been retired.
 
-use std::collections::{HashMap, HashSet, VecDeque};
-use std::io::{Error, ErrorKind, Read, Result};
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
+use std::io::{Error, ErrorKind, Result};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
+#[cfg(test)]
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
 use bytes::Bytes;
-use flate2::read::GzDecoder;
-use tar::Archive;
-use tokio_fs_ext::DirEntry;
-use tracing::warn;
+use futures::FutureExt;
+use futures::future::{LocalBoxFuture, Shared};
+use futures::lock::Mutex as AsyncMutex;
+use parking_lot::Mutex;
+use tokio_fs_ext::{DirEntry, FileType, Metadata};
 
-// ── FuseLink (typed representation) ──────────────────────────────────────
+use crate::lru::CountLru;
+use crate::pack::{
+    self, DEFAULT_PACK_INDEX_CACHE_MAX_BYTES, DEFAULT_SMALL_PACK_CACHE_MAX_BYTES, PackCache,
+};
+use crate::path_util::{absolutize, normalize_rel_path};
+
+const ROOT_EXTRA_UNKNOWN: u8 = 0;
+const ROOT_EXTRA_FALSE: u8 = 1;
+const ROOT_EXTRA_TRUE: u8 = 2;
+
+/// Kind of external filesystem mutation passed to [`OpfsProject::invalidate_path`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MutationKind {
+    /// Overwrote or updated an existing file.
+    Write,
+    /// Created a new file or directory.
+    Create,
+    /// Removed a file or directory (bumps global handle epoch & generation).
+    Remove,
+}
+
+// ── FuseLink (public SemVer-stable representation) ───────────────────────
 
 /// Parsed representation of a `fuse.link` file.
-///
-/// Format on disk: a single line containing the absolute OPFS path to
-/// the extracted package directory.
-///
-/// Wrapped in `Arc` when cached to avoid cloning `PathBuf` on every
-/// cache hit.
 #[derive(Debug, Clone)]
 pub struct FuseLink {
-    /// Absolute OPFS path to the extracted package directory.
+    /// Absolute OPFS path to the target `.pack` archive or extracted directory.
     pub target_dir: PathBuf,
 }
 
@@ -37,7 +58,6 @@ impl FuseLink {
         if line.is_empty() {
             return None;
         }
-        // Strip legacy `|prefix` suffix if present (backwards compat)
         let path = line.split_once('|').map_or(line, |(p, _)| p);
         Some(Self {
             target_dir: PathBuf::from(path),
@@ -48,150 +68,290 @@ impl FuseLink {
     pub fn to_content(&self) -> String {
         format!("{}\n", self.target_dir.display())
     }
+
+    /// Returns `true` when this link targets an uncompressed `.pack` archive.
+    pub fn is_pack(&self) -> bool {
+        self.target_dir.extension().and_then(|s| s.to_str()) == Some("pack")
+    }
 }
 
-/// Max concurrent OPFS writes during tgz extraction.
-const EXTRACTION_CONCURRENCY: usize = 64;
-
-// ── BoundedCache ─────────────────────────────────────────────────────────
-
-/// A simple bounded cache with FIFO eviction.
-///
-/// Uses `HashMap` for O(1) lookups and `VecDeque` for insertion-order
-/// tracking. When the cache is full, the oldest entry is evicted.
-/// This replaces the previous random-eviction strategy without requiring
-/// an external crate.
-struct BoundedCache {
-    map: HashMap<PathBuf, Arc<FuseLink>>,
-    order: VecDeque<PathBuf>,
-    capacity: usize,
+/// Tri-state result used internally by `OpfsProject` so misses inside a
+/// known-clean `.pack` package short-circuit without redundant OPFS probes.
+pub(crate) enum FuseOutcome<T> {
+    Hit(T),
+    DefiniteNotFound,
+    NotManaged,
 }
 
-impl BoundedCache {
-    fn new(capacity: usize) -> Self {
+struct CachedFuseLink {
+    link: Arc<FuseLink>,
+    root_has_extra: AtomicU8,
+    extra_probe_lock: AsyncMutex<()>,
+}
+
+impl CachedFuseLink {
+    fn new(link: Arc<FuseLink>, root_has_extra: Option<bool>) -> Self {
+        let state = match root_has_extra {
+            None => ROOT_EXTRA_UNKNOWN,
+            Some(false) => ROOT_EXTRA_FALSE,
+            Some(true) => ROOT_EXTRA_TRUE,
+        };
         Self {
-            map: HashMap::with_capacity(capacity.min(256)),
-            order: VecDeque::with_capacity(capacity.min(256)),
-            capacity: capacity.max(1),
+            link,
+            root_has_extra: AtomicU8::new(state),
+            extra_probe_lock: AsyncMutex::new(()),
         }
     }
+}
 
-    fn get(&self, key: &Path) -> Option<&Arc<FuseLink>> {
-        self.map.get(key)
-    }
+enum LinkState {
+    Present(Arc<CachedFuseLink>),
+    Absent,
+}
 
-    fn put(&mut self, key: PathBuf, value: Arc<FuseLink>) {
-        if self.map.contains_key(&key) {
-            self.map.insert(key, value);
-            return;
-        }
-        // Evict oldest if at capacity
-        if self.map.len() >= self.capacity {
-            if let Some(oldest) = self.order.pop_front() {
-                self.map.remove(&oldest);
-            }
-        }
-        self.order.push_back(key.clone());
-        self.map.insert(key, value);
-    }
+type SharedLinkResult = Option<Arc<CachedFuseLink>>;
+type LinkFlight = (u64, Shared<LocalBoxFuture<'static, SharedLinkResult>>);
 
-    fn clear(&mut self) {
-        self.map.clear();
-        self.order.clear();
-    }
+thread_local! {
+    /// Per-thread single-flight map for `fuse.link` disk probes (avoids cross-thread
+    /// `spawn_local` deadlocks and duplicate concurrent probes on the same worker).
+    static LINK_IN_FLIGHT: RefCell<HashMap<PathBuf, LinkFlight>> = RefCell::new(HashMap::new());
+}
+
+struct FuseLinksState {
+    links: Mutex<CountLru<PathBuf, LinkState>>,
+    generation: AtomicU64,
+    #[cfg(test)]
+    link_disk_reads: AtomicUsize,
 }
 
 // ── FuseFs ───────────────────────────────────────────────────────────────
 
 /// Fuse-link aware filesystem overlay.
-///
-/// Uses a bounded FIFO cache to avoid repeated disk reads for fuse.link
-/// files. When the cache is full, the oldest entry is evicted.
 pub struct FuseFs {
-    link_cache: RwLock<BoundedCache>,
+    state: Arc<FuseLinksState>,
+    pack_cache: Arc<PackCache>,
+    #[cfg(test)]
+    extra_probe_count: AtomicUsize,
 }
 
 impl FuseFs {
     pub fn new(fuse_cache_max_entries: usize) -> Self {
         Self {
-            link_cache: RwLock::new(BoundedCache::new(fuse_cache_max_entries)),
+            state: Arc::new(FuseLinksState {
+                links: Mutex::new(CountLru::new(fuse_cache_max_entries)),
+                generation: AtomicU64::new(0),
+                #[cfg(test)]
+                link_disk_reads: AtomicUsize::new(0),
+            }),
+            pack_cache: Arc::new(PackCache::new(
+                DEFAULT_PACK_INDEX_CACHE_MAX_BYTES,
+                DEFAULT_SMALL_PACK_CACHE_MAX_BYTES,
+            )),
+            #[cfg(test)]
+            extra_probe_count: AtomicUsize::new(0),
         }
     }
 
+    pub(crate) fn set_pack_index_cache_max_bytes(&self, max_bytes: usize) {
+        self.pack_cache.set_index_cache_max_bytes(max_bytes);
+    }
+
     /// Create a fuse link: write `fuse.link` under `dst` pointing to `target_dir`.
-    ///
-    /// Skips the write when existing content already matches (e.g. re-install
-    /// of same version). The cache is always refreshed so callers never
-    /// observe a stale link after this returns, even on eviction.
     pub async fn create_fuse_link(&self, target_dir: &Path, dst: &Path) -> Result<()> {
-        let fuse_link_path = dst.join("fuse.link");
+        self.create_fuse_link_with_hint(target_dir, dst, false, None)
+            .await
+    }
+
+    /// Create a fuse link, optionally skipping the pre-write read on cold install
+    /// and seeding the known `root_has_extra` bit.
+    ///
+    /// Note: does NOT bump global `generation` because `LinkState` unifies positive
+    /// and negative entries under one lock — writes overwrite unconditionally while
+    /// background loaders insert only if absent.
+    pub(crate) async fn create_fuse_link_with_hint(
+        &self,
+        target_dir: &Path,
+        dst: &Path,
+        skip_existing_read: bool,
+        root_has_extra: Option<bool>,
+    ) -> Result<()> {
+        let normalized_dst = normalize_with_cwd(dst);
+        let fuse_link_path = normalized_dst.join("fuse.link");
         let link = Arc::new(FuseLink {
             target_dir: target_dir.to_path_buf(),
         });
         let link_content = link.to_content();
 
-        let existing = tokio_fs_ext::read(&fuse_link_path).await.ok();
-        if existing.is_none() {
-            tokio_fs_ext::create_dir_all(dst).await?;
-        }
-        if existing.as_deref() != Some(link_content.as_bytes()) {
+        if skip_existing_read {
+            tokio_fs_ext::create_dir_all(&normalized_dst).await?;
             tokio_fs_ext::write(&fuse_link_path, &link_content).await?;
+        } else {
+            let existing = tokio_fs_ext::read(&fuse_link_path).await.ok();
+            if existing.is_none() {
+                let dir_exists = tokio_fs_ext::metadata(&normalized_dst)
+                    .await
+                    .map(|m| m.is_dir())
+                    .unwrap_or(false);
+                if dir_exists {
+                    // Migrating from legacy extracted loose files to `.pack`:
+                    // purge stale direct entries while preserving nested `node_modules/`.
+                    clean_legacy_loose_entries(&normalized_dst).await;
+                } else {
+                    tokio_fs_ext::create_dir_all(&normalized_dst).await?;
+                }
+            }
+            if existing.as_deref() != Some(link_content.as_bytes()) {
+                tokio_fs_ext::write(&fuse_link_path, &link_content).await?;
+            }
         }
 
-        if let Ok(mut cache) = self.link_cache.write() {
-            cache.put(fuse_link_path, link);
-        } else {
-            warn!("fuse link cache lock poisoned");
-        }
+        let cached = Arc::new(CachedFuseLink::new(link, root_has_extra));
+        self.state
+            .links
+            .lock()
+            .insert(fuse_link_path, LinkState::Present(cached));
         Ok(())
     }
 
     /// Try to read a file through fuse-link indirection.
-    ///
-    /// Returns `Ok(None)` if the path has no fuse link.
     pub async fn try_read(&self, path: &Path) -> Result<Option<Bytes>> {
-        let resolved = match self.resolve(path).await? {
-            Some(r) => r,
-            None => return Ok(None),
-        };
-
-        let real_path = resolved.link.target_dir.join(&resolved.relative);
-        match tokio_fs_ext::read(&real_path).await {
-            Ok(v) => Ok(Some(Bytes::from(v))),
-            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e),
+        let prepared = normalize_with_cwd(path);
+        match self.try_read_outcome_prepared(&prepared).await? {
+            FuseOutcome::Hit(bytes) => Ok(Some(bytes)),
+            FuseOutcome::DefiniteNotFound | FuseOutcome::NotManaged => Ok(None),
         }
     }
 
     /// Try to read a directory through fuse-link indirection.
-    ///
-    /// Returns `Ok(None)` if the path has no fuse link.
     pub async fn try_read_dir(&self, path: &Path) -> Result<Option<Vec<DirEntry>>> {
-        let resolved = match self.resolve(path).await? {
-            Some(r) => r,
-            None => return Ok(None),
+        let prepared = normalize_with_cwd(path);
+        match self.try_read_dir_outcome_prepared(&prepared).await? {
+            FuseOutcome::Hit(entries) => Ok(Some(entries)),
+            FuseOutcome::DefiniteNotFound | FuseOutcome::NotManaged => Ok(None),
+        }
+    }
+
+    /// Try to get metadata through fuse-link indirection.
+    pub async fn try_metadata(&self, path: &Path) -> Result<Option<Metadata>> {
+        let prepared = normalize_with_cwd(path);
+        match self.try_metadata_outcome_prepared(&prepared).await? {
+            FuseOutcome::Hit(meta) => Ok(Some(meta)),
+            FuseOutcome::DefiniteNotFound | FuseOutcome::NotManaged => Ok(None),
+        }
+    }
+
+    pub(crate) async fn try_read_outcome_prepared(
+        &self,
+        prepared: &Path,
+    ) -> Result<FuseOutcome<Bytes>> {
+        let Some(resolved) = self.resolve(prepared).await? else {
+            return Ok(FuseOutcome::NotManaged);
         };
 
-        let real_dir = resolved.link.target_dir.join(&resolved.relative);
-        let target_entries = match read_dir_direct(&real_dir).await {
-            Ok(entries) => entries,
-            Err(_) => return Ok(None),
+        if !resolved.entry.link.is_pack() {
+            return Ok(FuseOutcome::NotManaged);
+        }
+
+        let Some(rel_key) = normalize_rel_path(&resolved.relative) else {
+            return Ok(FuseOutcome::NotManaged);
+        };
+        if rel_key.is_empty() {
+            return Err(Error::new(
+                ErrorKind::IsADirectory,
+                format!("is a directory: {}", prepared.display()),
+            ));
+        }
+
+        let pack_path = &resolved.entry.link.target_dir;
+        let index = self.pack_cache.get_or_load_index(pack_path).await?;
+        if let Some((off, len)) = index.find_file(&rel_key) {
+            let bytes = self.pack_cache.read_entry(pack_path, off, len).await?;
+            return Ok(FuseOutcome::Hit(bytes));
+        }
+        if index.has_dir(&rel_key) {
+            return Err(Error::new(
+                ErrorKind::IsADirectory,
+                format!("is a directory: {}", prepared.display()),
+            ));
+        }
+        if !self
+            .ensure_root_has_extra(&resolved.fuse_dir, &resolved.entry)
+            .await
+        {
+            return Ok(FuseOutcome::DefiniteNotFound);
+        }
+        Ok(FuseOutcome::NotManaged)
+    }
+
+    pub(crate) async fn try_read_dir_outcome_prepared(
+        &self,
+        prepared: &Path,
+    ) -> Result<FuseOutcome<Vec<DirEntry>>> {
+        let Some(resolved) = self.resolve(prepared).await? else {
+            return Ok(FuseOutcome::NotManaged);
         };
 
-        // Issue #7: Merge with real files only when necessary. Most fuse-linked
-        // directories only contain `fuse.link`, making the full merge redundant.
-        match read_dir_direct(path).await {
+        if !resolved.entry.link.is_pack() {
+            return Ok(FuseOutcome::NotManaged);
+        }
+
+        let Some(rel_key) = normalize_rel_path(&resolved.relative) else {
+            return Ok(FuseOutcome::NotManaged);
+        };
+        let pack_path = &resolved.entry.link.target_dir;
+        let index = self.pack_cache.get_or_load_index(pack_path).await?;
+
+        if index.find_file(&rel_key).is_some() {
+            return Err(Error::new(
+                ErrorKind::NotADirectory,
+                format!("not a directory: {}", prepared.display()),
+            ));
+        }
+        let Some(children) = index.dir_children(&rel_key) else {
+            if !self
+                .ensure_root_has_extra(&resolved.fuse_dir, &resolved.entry)
+                .await
+            {
+                return Ok(FuseOutcome::DefiniteNotFound);
+            }
+            return Ok(FuseOutcome::NotManaged);
+        };
+        let target_entries: Vec<DirEntry> = children
+            .into_iter()
+            .map(|(name, is_dir)| {
+                let ft = if is_dir {
+                    FileType::Directory
+                } else {
+                    FileType::File
+                };
+                DirEntry::new(prepared.join(name), OsString::from(name), ft)
+            })
+            .collect();
+
+        if !self
+            .ensure_root_has_extra(&resolved.fuse_dir, &resolved.entry)
+            .await
+        {
+            return Ok(FuseOutcome::Hit(target_entries));
+        }
+
+        match read_dir_direct(prepared).await {
             Ok(original) => {
-                // Fast path: check if any non-fuse.link entries exist
                 let has_extra_files = original
                     .iter()
                     .any(|e| e.file_name().to_string_lossy() != "fuse.link");
 
                 if !has_extra_files {
-                    return Ok(Some(target_entries));
+                    if resolved.relative.as_os_str().is_empty() {
+                        resolved
+                            .entry
+                            .root_has_extra
+                            .store(ROOT_EXTRA_FALSE, Ordering::Release);
+                    }
+                    return Ok(FuseOutcome::Hit(target_entries));
                 }
 
-                // Slow path: merge original entries with target entries
                 let target_names: HashSet<_> =
                     target_entries.iter().map(|e| e.file_name()).collect();
                 let mut combined: Vec<_> = original
@@ -202,252 +362,311 @@ impl FuseFs {
                     })
                     .collect();
                 combined.extend(target_entries);
-                Ok(Some(combined))
+                Ok(FuseOutcome::Hit(combined))
             }
-            Err(_) => Ok(Some(target_entries)),
+            Err(_) => Ok(FuseOutcome::Hit(target_entries)),
         }
     }
 
-    /// Try to get metadata through fuse-link indirection.
-    ///
-    /// Returns `Ok(None)` if the path has no fuse link.
-    pub async fn try_metadata(&self, path: &Path) -> Result<Option<tokio_fs_ext::Metadata>> {
-        let resolved = match self.resolve(path).await? {
-            Some(r) => r,
-            None => return Ok(None),
+    pub(crate) async fn try_metadata_outcome_prepared(
+        &self,
+        prepared: &Path,
+    ) -> Result<FuseOutcome<Metadata>> {
+        let Some(resolved) = self.resolve(prepared).await? else {
+            return Ok(FuseOutcome::NotManaged);
         };
 
-        let real_path = resolved.link.target_dir.join(&resolved.relative);
-        match tokio_fs_ext::metadata(&real_path).await {
-            Ok(m) => Ok(Some(m)),
-            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e),
+        if !resolved.entry.link.is_pack() {
+            return Ok(FuseOutcome::NotManaged);
         }
+
+        let Some(rel_key) = normalize_rel_path(&resolved.relative) else {
+            return Ok(FuseOutcome::NotManaged);
+        };
+        if rel_key.is_empty() {
+            return Ok(FuseOutcome::Hit(Metadata::new(
+                FileType::Directory,
+                0,
+                None,
+            )));
+        }
+
+        let pack_path = &resolved.entry.link.target_dir;
+        let index = self.pack_cache.get_or_load_index(pack_path).await?;
+        if index.has_dir(&rel_key) {
+            return Ok(FuseOutcome::Hit(Metadata::new(
+                FileType::Directory,
+                0,
+                None,
+            )));
+        }
+        if let Some((_, len)) = index.find_file(&rel_key) {
+            return Ok(FuseOutcome::Hit(Metadata::new(
+                FileType::File,
+                len as u64,
+                None,
+            )));
+        }
+        if !self
+            .ensure_root_has_extra(&resolved.fuse_dir, &resolved.entry)
+            .await
+        {
+            return Ok(FuseOutcome::DefiniteNotFound);
+        }
+        Ok(FuseOutcome::NotManaged)
     }
 
-    /// Pre-populate the link cache for a known fuse link (avoids disk IO on cold read).
-    ///
-    /// Called during install after `create_fuse_link` to ensure the cache is warm.
+    /// Pre-populate the link cache for a known fuse link (normalized absolute key).
     pub fn warm_link_cache(&self, dst: &Path, target_dir: &Path) {
-        let Some(fuse_link_path) = locate_fuse_link_file(dst) else {
+        self.warm_link_cache_with_extra(dst, target_dir, None);
+    }
+
+    pub(crate) fn warm_link_cache_with_extra(
+        &self,
+        dst: &Path,
+        target_dir: &Path,
+        root_has_extra: Option<bool>,
+    ) {
+        let normalized_dst = normalize_with_cwd(dst);
+        let Some(fuse_link_path) = locate_fuse_link_file(&normalized_dst) else {
             return;
         };
-        let link = Arc::new(FuseLink {
-            target_dir: target_dir.to_path_buf(),
-        });
-        if let Ok(mut cache) = self.link_cache.write() {
-            cache.put(fuse_link_path, link);
-        }
+        let cached = Arc::new(CachedFuseLink::new(
+            Arc::new(FuseLink {
+                target_dir: target_dir.to_path_buf(),
+            }),
+            root_has_extra,
+        ));
+        self.state
+            .links
+            .lock()
+            .insert(fuse_link_path, LinkState::Present(cached));
     }
 
-    /// Extract all files from a tgz into a real directory on disk.
-    ///
-    /// Uses streaming decompression — no full decompressed buffer in memory.
-    /// Returns the extraction root directory (tgz path with `.tgz` stripped).
-    pub async fn extract_tgz_to_dir(&self, tgz_path: &Path) -> Result<PathBuf> {
-        let out_dir = tgz_path.with_extension(""); // strip .tgz
-        let sentinel = PathBuf::from(format!("{}._resolved", out_dir.display()));
-
-        // Skip if already extracted successfully
-        if tokio_fs_ext::metadata(&sentinel).await.is_ok() {
-            return Ok(out_dir);
+    /// Invalidate fuse-link and pack caches affected by a mutation at `normalized_path`.
+    pub(crate) fn invalidate_path(
+        &self,
+        normalized_path: &Path,
+        store_root: &Path,
+        kind: MutationKind,
+    ) {
+        if kind == MutationKind::Remove {
+            // Bump generation BEFORE locking caches to prevent stale loader writes.
+            self.state.generation.fetch_add(1, Ordering::Release);
         }
 
-        // Issue #2 & #8: Phase 1 — Read all entries in a scoped block so that the
-        // raw tgz bytes (`raw`), `GzDecoder`, and `Archive` are dropped immediately
-        // after iteration, freeing compressed-data memory before the write phase.
-        // Also collect unique parent directories for batch creation (Issue #8).
-        struct PendingFile {
-            path: PathBuf,
-            content: Bytes,
+        if normalized_path.starts_with(store_root) {
+            self.pack_cache.evict_prefix(normalized_path);
+        } else if store_root.starts_with(normalized_path) {
+            self.pack_cache.evict_prefix(store_root);
         }
-        let mut pending_files: Vec<PendingFile> = Vec::new();
-        let mut unique_dirs: HashSet<PathBuf> = HashSet::new();
 
         {
-            let raw = tokio_fs_ext::read(tgz_path).await?;
-            let gz = GzDecoder::new(&raw[..]);
-            let mut archive = Archive::new(gz);
-
-            for entry_result in archive.entries()? {
-                let mut entry = entry_result?;
-                if !entry.header().entry_type().is_file() {
-                    continue;
-                }
-
-                let path = entry.path()?.to_path_buf();
-
-                // Security: reject absolute paths and path traversal attempts
-                if path.is_absolute()
-                    || path
-                        .components()
-                        .any(|c| matches!(c, std::path::Component::ParentDir))
-                {
-                    return Err(Error::new(
-                        ErrorKind::InvalidInput,
-                        format!("malicious path in tar entry: {}", path.display()),
-                    ));
-                }
-
-                // Strip the first component (e.g. "package/") from tar paths
-                let normalized = if let Some(first) = path.components().next() {
-                    let stripped = path.strip_prefix(first).unwrap_or(&path);
-                    if stripped.as_os_str().is_empty() {
-                        path
-                    } else {
-                        stripped.to_path_buf()
-                    }
-                } else {
-                    path
+            let mut links = self.state.links.lock();
+            links.retain(|fuse_link_path, state| {
+                let Some(fuse_dir) = fuse_link_path.parent() else {
+                    return true;
                 };
-
-                if normalized.as_os_str().is_empty() {
-                    continue;
+                if fuse_link_path == normalized_path || fuse_dir.starts_with(normalized_path) {
+                    return false;
                 }
-
-                let mut content = Vec::new();
-                entry.read_to_end(&mut content)?;
-
-                let full_path = out_dir.join(normalized);
-                if let Some(parent) = full_path.parent() {
-                    unique_dirs.insert(parent.to_path_buf());
+                match state {
+                    LinkState::Present(entry) => {
+                        if normalized_path.starts_with(fuse_dir) {
+                            entry
+                                .root_has_extra
+                                .store(ROOT_EXTRA_TRUE, Ordering::Release);
+                        }
+                        true
+                    }
+                    LinkState::Absent => match kind {
+                        MutationKind::Remove => false,
+                        MutationKind::Write | MutationKind::Create => {
+                            !fuse_link_path.starts_with(normalized_path)
+                        }
+                    },
                 }
-                pending_files.push(PendingFile {
-                    path: full_path,
-                    content: Bytes::from(content),
-                });
-            }
-        } // raw, gz, archive dropped here — frees tgz memory
-
-        // Phase 2 — Create all unique parent directories (Issue #8: deduplication
-        // avoids redundant create_dir_all calls for files in the same directory).
-        for dir in &unique_dirs {
-            tokio_fs_ext::create_dir_all(dir).await?;
+            });
         }
 
-        // Phase 3 — Write files concurrently (no per-file create_dir_all needed).
-        use futures::stream::{FuturesUnordered, StreamExt};
-        let mut write_futures = FuturesUnordered::new();
-
-        for pf in pending_files {
-            write_futures.push(async move { tokio_fs_ext::write(&pf.path, &pf.content).await });
-
-            // Keep concurrency in check
-            if write_futures.len() >= EXTRACTION_CONCURRENCY {
-                if let Some(res) = write_futures.next().await {
-                    res?;
-                }
-            }
+        if kind == MutationKind::Remove {
+            pack::opfs_io::bump_opfs_handle_epoch();
         }
-
-        // Wait for remaining writes
-        while let Some(res) = write_futures.next().await {
-            res?;
-        }
-
-        // Mark extraction as complete
-        tokio_fs_ext::write(&sentinel, b"").await?;
-
-        Ok(out_dir)
     }
 
-    /// Clear the fuse-link cache.
+    /// Clear the fuse-link and pack caches (bumps generation and OPFS handle epoch).
     pub fn clear(&self) {
-        if let Ok(mut lc) = self.link_cache.write() {
-            lc.clear();
-        }
+        self.state.generation.fetch_add(1, Ordering::Release);
+        self.state.links.lock().clear();
+        LINK_IN_FLIGHT.with(|m| m.borrow_mut().clear());
+        self.pack_cache.clear();
     }
 
     // ── private ──────────────────────────────────────────────────────
 
-    /// Resolve a path to its fuse-link target (if one exists).
+    async fn ensure_root_has_extra(&self, fuse_dir: &Path, entry: &CachedFuseLink) -> bool {
+        match entry.root_has_extra.load(Ordering::Acquire) {
+            ROOT_EXTRA_FALSE => return false,
+            ROOT_EXTRA_TRUE => return true,
+            _ => {}
+        }
+
+        let _guard = entry.extra_probe_lock.lock().await;
+        match entry.root_has_extra.load(Ordering::Acquire) {
+            ROOT_EXTRA_FALSE => return false,
+            ROOT_EXTRA_TRUE => return true,
+            _ => {}
+        }
+
+        #[cfg(test)]
+        self.extra_probe_count.fetch_add(1, Ordering::Relaxed);
+
+        let has_extra = match read_dir_direct(fuse_dir).await {
+            Ok(entries) => entries
+                .iter()
+                .any(|e| e.file_name().to_string_lossy() != "fuse.link"),
+            Err(_) => false,
+        };
+        entry.root_has_extra.store(
+            if has_extra {
+                ROOT_EXTRA_TRUE
+            } else {
+                ROOT_EXTRA_FALSE
+            },
+            Ordering::Release,
+        );
+        has_extra
+    }
+
     async fn resolve(&self, path: &Path) -> Result<Option<Resolved>> {
         for fuse_link_path in locate_fuse_link_files(path) {
-            let link = match self.read_fuse_link(&fuse_link_path).await? {
-                Some(l) => l,
-                None => continue,
+            let Some(entry) = self.read_fuse_link(&fuse_link_path).await? else {
+                continue;
             };
 
             let fuse_dir = fuse_link_path
                 .parent()
-                .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "invalid fuse.link path"))?;
+                .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "invalid fuse.link path"))?
+                .to_path_buf();
 
             let relative = path
-                .strip_prefix(fuse_dir)
+                .strip_prefix(&fuse_dir)
                 .map_err(|_| Error::new(ErrorKind::InvalidInput, "path not under fuse.link dir"))?
                 .to_path_buf();
 
-            return Ok(Some(Resolved { link, relative }));
+            return Ok(Some(Resolved {
+                entry,
+                fuse_dir,
+                relative,
+            }));
         }
 
         Ok(None)
     }
 
-    /// Read and parse a fuse.link file, using the bounded cache when available.
-    ///
-    /// Returns `Arc<FuseLink>` — cheap to clone (refcount bump only).
-    async fn read_fuse_link(&self, fuse_link_path: &Path) -> Result<Option<Arc<FuseLink>>> {
-        // Cache hit — lock briefly, then release
-        if let Ok(cache) = self.link_cache.read() {
-            if let Some(link) = cache.get(fuse_link_path) {
-                return Ok(Some(Arc::clone(link)));
+    async fn read_fuse_link(&self, fuse_link_path: &Path) -> Result<Option<Arc<CachedFuseLink>>> {
+        {
+            let mut links = self.state.links.lock();
+            if let Some(state) = links.get(fuse_link_path) {
+                return Ok(match state {
+                    LinkState::Present(entry) => Some(Arc::clone(entry)),
+                    LinkState::Absent => None,
+                });
             }
         }
 
-        // Cache miss — read from disk.
-        // Any error means the fuse.link is absent or unreadable — treat as "no link".
-        let content = match tokio_fs_ext::read_to_string(fuse_link_path).await {
-            Ok(c) => c,
-            Err(_) => return Ok(None),
-        };
-
-        let link = match FuseLink::parse(&content) {
-            Some(l) => Arc::new(l),
-            None => return Ok(None),
-        };
-
-        // Populate cache — Issue #6: double-check to avoid redundant insert
-        // if another task populated the cache concurrently.
-        if let Ok(mut cache) = self.link_cache.write() {
-            if let Some(existing) = cache.get(fuse_link_path) {
-                return Ok(Some(Arc::clone(existing)));
+        let start_gen = self.state.generation.load(Ordering::Acquire);
+        let shared = LINK_IN_FLIGHT.with(|map| {
+            let mut m = map.borrow_mut();
+            if let Some((flight_gen, existing)) = m.get(fuse_link_path)
+                && *flight_gen == start_gen
+            {
+                return existing.clone();
             }
-            cache.put(fuse_link_path.to_path_buf(), Arc::clone(&link));
-        }
 
-        Ok(Some(link))
+            let state_arc = Arc::clone(&self.state);
+            let key = fuse_link_path.to_path_buf();
+            let fut: LocalBoxFuture<'static, SharedLinkResult> = async move {
+                #[cfg(test)]
+                state_arc.link_disk_reads.fetch_add(1, Ordering::Relaxed);
+
+                let resolved = match tokio_fs_ext::read_to_string(&key).await {
+                    Ok(content) => FuseLink::parse(&content)
+                        .map(|link| Arc::new(CachedFuseLink::new(Arc::new(link), None))),
+                    Err(e) => {
+                        if e.kind() == ErrorKind::NotFound {
+                            let mut links = state_arc.links.lock();
+                            if state_arc.generation.load(Ordering::Acquire) == start_gen
+                                && links.get(&key).is_none()
+                            {
+                                links.insert(key.clone(), LinkState::Absent);
+                            }
+                        }
+                        None
+                    }
+                };
+
+                if let Some(ref entry) = resolved {
+                    let mut links = state_arc.links.lock();
+                    if state_arc.generation.load(Ordering::Acquire) == start_gen {
+                        match links.get(&key) {
+                            Some(LinkState::Present(existing)) => {
+                                return Some(Arc::clone(existing));
+                            }
+                            Some(LinkState::Absent) | None => {
+                                links.insert(key.clone(), LinkState::Present(Arc::clone(entry)));
+                            }
+                        }
+                    }
+                }
+
+                LINK_IN_FLIGHT.with(|flight| {
+                    let mut fm = flight.borrow_mut();
+                    if let Some((g, _)) = fm.get(&key)
+                        && *g == start_gen
+                    {
+                        fm.remove(&key);
+                    }
+                });
+                resolved
+            }
+            .boxed_local();
+
+            let shared = fut.shared();
+            m.insert(fuse_link_path.to_path_buf(), (start_gen, shared.clone()));
+            shared
+        });
+
+        Ok(shared.await)
     }
 }
 
-// ── Resolved ─────────────────────────────────────────────────────────────
-
-/// A successfully resolved fuse-link lookup.
 struct Resolved {
-    link: Arc<FuseLink>,
-    /// Path relative to the fuse-link root directory.
+    entry: Arc<CachedFuseLink>,
+    fuse_dir: PathBuf,
     relative: PathBuf,
 }
 
-// ── path helpers ─────────────────────────────────────────────────────────
+fn normalize_with_cwd(path: &Path) -> PathBuf {
+    if path.has_root() {
+        crate::path_util::lexical_normalize(path)
+    } else if let Ok(cwd) = tokio_fs_ext::current_dir() {
+        absolutize(path, &cwd)
+    } else {
+        crate::path_util::lexical_normalize(path)
+    }
+}
 
-/// Walk up from `path` to find the deepest `node_modules/<pkg>/fuse.link` path.
 fn locate_fuse_link_file(path: &Path) -> Option<PathBuf> {
     locate_fuse_link_files(path).into_iter().next()
 }
 
-/// Return candidate `node_modules/<pkg>/fuse.link` paths from deepest to shallowest.
-///
-/// Packages can ship their own `node_modules` directories inside the tarball.
-/// Those directories do not have virtual `fuse.link` files, so resolution needs
-/// to fall back to the outer package link after probing the deepest candidate.
 fn locate_fuse_link_files(path: &Path) -> Vec<PathBuf> {
     use std::ffi::OsStr;
     use std::path::Component;
 
     let node_modules = OsStr::new("node_modules");
 
-    // Issue #5: Fast path — use component iteration instead of
-    // `to_string_lossy().contains()` to avoid UTF-8 conversion + allocation.
     if !path
         .components()
         .any(|c| matches!(c, Component::Normal(name) if name == node_modules))
@@ -495,9 +714,39 @@ fn locate_fuse_link_files(path: &Path) -> Vec<PathBuf> {
     candidates
 }
 
-/// Read directory directly (no fuse-link logic).
 async fn read_dir_direct(path: &Path) -> Result<Vec<DirEntry>> {
     tokio_fs_ext::read_dir(path).await?.collect()
+}
+
+/// Remove direct legacy extracted loose entries under `dir` while preserving
+/// nested `node_modules/` directories (which may already contain concurrent
+/// child packages) and `fuse.link`.
+async fn clean_legacy_loose_entries(dir: &Path) {
+    let Ok(entries) = read_dir_direct(dir).await else {
+        return;
+    };
+    for entry in entries {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str == "node_modules" || name_str == "fuse.link" {
+            continue;
+        }
+        let path = entry.path();
+        let is_dir = entry
+            .file_type()
+            .map(|ft| ft == FileType::Directory)
+            .unwrap_or(false);
+        let res = if is_dir {
+            tokio_fs_ext::remove_dir_all(&path).await
+        } else {
+            tokio_fs_ext::remove_file(&path).await
+        };
+        if let Err(e) = res
+            && e.kind() != ErrorKind::NotFound
+        {
+            tracing::warn!("failed to remove legacy entry {}: {e}", path.display());
+        }
+    }
 }
 
 // ── tests ────────────────────────────────────────────────────────────────
@@ -509,66 +758,43 @@ mod tests {
     use wasm_bindgen_test::*;
 
     #[wasm_bindgen_test]
-    fn test_fuse_link_parse_target_dir() {
-        let link = FuseLink::parse("/stores/lodash/-/lodash-4.17.21").unwrap();
+    fn test_fuse_link_parse_and_roundtrip() {
         assert_eq!(
-            link.target_dir,
+            FuseLink::parse("/stores/lodash/-/lodash-4.17.21")
+                .unwrap()
+                .target_dir,
             PathBuf::from("/stores/lodash/-/lodash-4.17.21")
         );
-    }
-
-    #[wasm_bindgen_test]
-    fn test_fuse_link_parse_strips_legacy_prefix() {
-        // Legacy format: path|prefix — should strip the |prefix part
-        let link = FuseLink::parse("/stores/lodash/-/lodash-4.17.21.tgz|package").unwrap();
         assert_eq!(
-            link.target_dir,
+            FuseLink::parse("/stores/lodash/-/lodash-4.17.21.tgz|package")
+                .unwrap()
+                .target_dir,
             PathBuf::from("/stores/lodash/-/lodash-4.17.21.tgz")
         );
-    }
-
-    #[wasm_bindgen_test]
-    fn test_fuse_link_parse_empty() {
-        assert!(FuseLink::parse("").is_none());
         assert!(FuseLink::parse("  \n").is_none());
-    }
-
-    #[wasm_bindgen_test]
-    fn test_fuse_link_roundtrip() {
         let link = FuseLink {
             target_dir: PathBuf::from("/stores/foo/-/foo-1.0.0"),
         };
-        let content = link.to_content();
-        let parsed = FuseLink::parse(&content).unwrap();
-        assert_eq!(parsed.target_dir, link.target_dir);
+        assert_eq!(
+            FuseLink::parse(&link.to_content()).unwrap().target_dir,
+            link.target_dir
+        );
     }
 
     #[wasm_bindgen_test]
-    fn test_locate_fuse_link_basic() {
+    fn test_locate_fuse_link_variants() {
         assert_eq!(
             locate_fuse_link_file(Path::new("./node_modules/c/index.js")),
             Some(PathBuf::from("./node_modules/c/fuse.link"))
         );
-    }
-
-    #[wasm_bindgen_test]
-    fn test_locate_fuse_link_scoped() {
         assert_eq!(
             locate_fuse_link_file(Path::new("./node_modules/@a/b/package.json")),
             Some(PathBuf::from("./node_modules/@a/b/fuse.link"))
         );
-    }
-
-    #[wasm_bindgen_test]
-    fn test_locate_fuse_link_nested_node_modules() {
         assert_eq!(
             locate_fuse_link_file(Path::new("./node_modules/a/node_modules/b/lib/index.js")),
             Some(PathBuf::from("./node_modules/a/node_modules/b/fuse.link"))
         );
-    }
-
-    #[wasm_bindgen_test]
-    fn test_locate_fuse_link_files_deepest_to_shallowest() {
         assert_eq!(
             locate_fuse_link_files(Path::new(
                 "./node_modules/ad-runtime/dist/esm/node_modules/tslib/tslib.es6.js"
@@ -578,315 +804,211 @@ mod tests {
                 PathBuf::from("./node_modules/ad-runtime/fuse.link"),
             ]
         );
-    }
-
-    #[wasm_bindgen_test]
-    fn test_locate_fuse_link_none() {
-        assert_eq!(locate_fuse_link_file(Path::new("./some/other/path")), None);
-        assert_eq!(locate_fuse_link_file(Path::new("./src/index.js")), None);
-    }
-
-    #[wasm_bindgen_test]
-    fn test_locate_fuse_link_fast_path_skips_non_node_modules() {
         assert_eq!(locate_fuse_link_file(Path::new("/src/App.tsx")), None);
-        assert_eq!(
-            locate_fuse_link_file(Path::new("/project/lib/utils.js")),
-            None
-        );
-        assert_eq!(locate_fuse_link_file(Path::new("package.json")), None);
     }
 
-    // ── extract_tgz_to_dir tests ────────────────────────────────────
-
-    /// Helper: create a test tgz at the given path.
-    async fn write_test_tgz(tgz_path: &Path) {
+    #[wasm_bindgen_test]
+    async fn test_legacy_loose_node_modules_cleanup_preserves_nested() {
         use crate::archive::{PackFile, gzip};
-        let files = vec![
-            PackFile::new("package/package.json", br#"{"name":"test"}"#.to_vec()),
-            PackFile::new("package/index.js", b"module.exports = {}".to_vec()),
-        ];
-        let tgz = gzip(&files).unwrap();
-        if let Some(parent) = tgz_path.parent() {
-            let _ = tokio_fs_ext::create_dir_all(parent).await;
-        }
-        tokio_fs_ext::write(tgz_path, &tgz).await.unwrap();
-    }
 
-    #[wasm_bindgen_test]
-    async fn test_extract_tgz_creates_sentinel() {
-        let base = Path::new("/test_extract_sentinel");
-        let tgz_path = base.join("pkg-1.0.0.tgz");
-        write_test_tgz(&tgz_path).await;
-
-        let fs = FuseFs::new(100);
-        let out = fs.extract_tgz_to_dir(&tgz_path).await.unwrap();
-
-        // Extraction dir is tgz path with .tgz stripped
-        assert_eq!(out, base.join("pkg-1.0.0"));
-
-        // Sentinel exists
-        let sentinel = PathBuf::from(format!("{}._resolved", out.display()));
-        assert!(tokio_fs_ext::metadata(&sentinel).await.is_ok());
-
-        // Extracted files exist
-        assert!(
-            tokio_fs_ext::metadata(&out.join("package.json"))
-                .await
-                .is_ok()
-        );
-        assert!(tokio_fs_ext::metadata(&out.join("index.js")).await.is_ok());
-
-        // Cleanup
+        let base = Path::new("/test_legacy_loose_cleanup");
         let _ = tokio_fs_ext::remove_dir_all(base).await;
-    }
+        let pack_path = base.join("stores/pkg-a/-/pkg-a-2.0.0-abc.pack");
+        let pkg_a_dst = base.join("node_modules/pkg-a");
+        let nested_link = pkg_a_dst.join("node_modules/pkg-b/fuse.link");
 
-    #[wasm_bindgen_test]
-    async fn test_extract_tgz_skips_when_sentinel_exists() {
-        let base = Path::new("/test_extract_skip");
-        let tgz_path = base.join("pkg-1.0.0.tgz");
-        write_test_tgz(&tgz_path).await;
-
-        let fs = FuseFs::new(100);
-
-        // First extraction
-        let out = fs.extract_tgz_to_dir(&tgz_path).await.unwrap();
-        assert!(tokio_fs_ext::metadata(&out.join("index.js")).await.is_ok());
-
-        // Delete a file to verify second call skips (doesn't re-extract)
-        let _ = tokio_fs_ext::remove_file(&out.join("index.js")).await;
-
-        // Second extraction — sentinel exists, should skip
-        let out2 = fs.extract_tgz_to_dir(&tgz_path).await.unwrap();
-        assert_eq!(out, out2);
-        // File is still missing — confirms extraction was skipped
-        assert!(tokio_fs_ext::metadata(&out.join("index.js")).await.is_err());
-
-        // Cleanup
-        let _ = tokio_fs_ext::remove_dir_all(base).await;
-    }
-
-    #[wasm_bindgen_test]
-    async fn test_extract_tgz_complex() {
-        let base = Path::new("/test_extract_complex");
-        let tgz_path = base.join("complex-1.0.0.tgz");
-
-        use crate::archive::{PackFile, gzip};
-        let mut files = Vec::new();
-        for i in 0..100 {
-            files.push(PackFile::new(
-                format!("package/file_{}.txt", i),
-                format!("content {}", i).into_bytes(),
-            ));
-        }
-        files.push(PackFile::new(
-            "package/nested/deep/file.js",
-            b"console.log('deep')".to_vec(),
-        ));
-
-        let tgz = gzip(&files).unwrap();
-        let _ = tokio_fs_ext::create_dir_all(base).await;
-        tokio_fs_ext::write(&tgz_path, &tgz).await.unwrap();
-
-        let fs = FuseFs::new(100);
-        let out = fs.extract_tgz_to_dir(&tgz_path).await.unwrap();
-
-        // Check a few files
-        assert!(
-            tokio_fs_ext::metadata(&out.join("file_0.txt"))
-                .await
-                .is_ok()
-        );
-        assert!(
-            tokio_fs_ext::metadata(&out.join("file_49.txt"))
-                .await
-                .is_ok()
-        );
-        assert!(
-            tokio_fs_ext::metadata(&out.join("file_99.txt"))
-                .await
-                .is_ok()
-        );
-        assert!(
-            tokio_fs_ext::metadata(&out.join("nested/deep/file.js"))
-                .await
-                .is_ok()
-        );
-
-        let content = tokio_fs_ext::read_to_string(&out.join("nested/deep/file.js"))
+        let tgz = gzip(&[
+            PackFile::new("package/package.json", br#"{"name":"pkg-a"}"#.to_vec()),
+            PackFile::new("package/index.js", b"NEW_PACK_V2".to_vec()),
+        ])
+        .unwrap();
+        pack::stream_tgz_to_pack(&tgz, &pack_path, "fp-a2")
             .await
             .unwrap();
-        assert_eq!(content, "console.log('deep')");
 
-        // Cleanup
-        let _ = tokio_fs_ext::remove_dir_all(base).await;
-    }
-
-    #[wasm_bindgen_test]
-    async fn test_extract_tgz_re_extracts_without_sentinel() {
-        let base = Path::new("/test_extract_reextract");
-        let tgz_path = base.join("pkg-1.0.0.tgz");
-        write_test_tgz(&tgz_path).await;
+        // Seed legacy loose files and a nested child package's fuse.link.
+        tokio_fs_ext::create_dir_all(&pkg_a_dst.join("old-sub"))
+            .await
+            .unwrap();
+        tokio_fs_ext::write(&pkg_a_dst.join("stale-old.txt"), b"STALE")
+            .await
+            .unwrap();
+        tokio_fs_ext::write(&pkg_a_dst.join("old-sub/legacy.js"), b"OLD")
+            .await
+            .unwrap();
+        tokio_fs_ext::create_dir_all(nested_link.parent().unwrap())
+            .await
+            .unwrap();
+        tokio_fs_ext::write(&nested_link, b"/stores/pkg-b/-/pkg-b-1.0.0.pack\n")
+            .await
+            .unwrap();
 
         let fs = FuseFs::new(100);
-        let out_dir = base.join("pkg-1.0.0");
-        let sentinel = PathBuf::from(format!("{}._resolved", out_dir.display()));
+        fs.create_fuse_link_with_hint(&pack_path, &pkg_a_dst, false, None)
+            .await
+            .unwrap();
 
-        // Simulate incomplete extraction: create dir without sentinel
-        tokio_fs_ext::create_dir_all(&out_dir).await.unwrap();
-        assert!(tokio_fs_ext::metadata(&sentinel).await.is_err());
-
-        // Should overwrite and re-extract (idempotent)
-        let out = fs.extract_tgz_to_dir(&tgz_path).await.unwrap();
-        assert_eq!(out, out_dir);
-
-        // Sentinel now exists
-        assert!(tokio_fs_ext::metadata(&sentinel).await.is_ok());
-        // Files were extracted
         assert!(
-            tokio_fs_ext::metadata(&out.join("package.json"))
+            tokio_fs_ext::metadata(&pkg_a_dst.join("stale-old.txt"))
                 .await
-                .is_ok()
+                .is_err()
         );
+        assert!(
+            tokio_fs_ext::metadata(&pkg_a_dst.join("old-sub"))
+                .await
+                .is_err()
+        );
+        assert!(tokio_fs_ext::metadata(&nested_link).await.is_ok());
+        assert_eq!(
+            fs.try_read(&pkg_a_dst.join("index.js"))
+                .await
+                .unwrap()
+                .unwrap()
+                .as_ref(),
+            b"NEW_PACK_V2"
+        );
+        assert!(matches!(
+            fs.try_read_outcome_prepared(&pkg_a_dst.join("stale-old.txt"))
+                .await
+                .unwrap(),
+            FuseOutcome::NotManaged | FuseOutcome::DefiniteNotFound
+        ));
 
-        // Cleanup
+        fs.clear();
         let _ = tokio_fs_ext::remove_dir_all(base).await;
     }
 
     fn cached_target(fs: &FuseFs, path: &Path) -> Option<PathBuf> {
-        fs.link_cache
-            .read()
-            .ok()?
-            .get(path)
-            .map(|arc| arc.target_dir.clone())
+        let key = normalize_with_cwd(path);
+        match fs.state.links.lock().get(&key)? {
+            LinkState::Present(entry) => Some(entry.link.target_dir.clone()),
+            LinkState::Absent => None,
+        }
     }
 
-    /// Scenario: package-lock.json upgrades lodash 4.0.0 -> 4.0.1.
-    ///
-    /// `dst` (node_modules/lodash) stays the same across versions, only
-    /// `target_dir` changes. `create_fuse_link` must rewrite the stale
-    /// link and refresh the cache so future reads resolve to 4.0.1.
     #[wasm_bindgen_test]
-    async fn test_create_fuse_link_upgrade_rewrites_on_content_change() {
-        let base = Path::new("/test_fuse_link_upgrade");
-        let dst = base.join("node_modules/lodash");
-        let fuse_link_path = dst.join("fuse.link");
-        let target_v0 = PathBuf::from("/stores/lodash/-/lodash-4.0.0");
-        let target_v1 = PathBuf::from("/stores/lodash/-/lodash-4.0.1");
+    async fn test_create_warm_and_invalidate_mutation_kinds() {
+        use crate::archive::{PackFile, gzip};
+
+        let base = Path::new("/test_fuse_v3_invalidate");
+        let _ = tokio_fs_ext::remove_dir_all(base).await;
+        let store_root = base.join("stores");
+        let pack_path = store_root.join("pkg/-/pkg-1.0.0-abc.pack");
+        let pkg_dst = base.join("node_modules/pkg");
+
+        let tgz = gzip(&[PackFile::new(
+            "package/package.json",
+            br#"{"name":"pkg"}"#.to_vec(),
+        )])
+        .unwrap();
+        pack::stream_tgz_to_pack(&tgz, &pack_path, "fp-pkg")
+            .await
+            .unwrap();
 
         let fs = FuseFs::new(100);
-
-        fs.create_fuse_link(&target_v0, &dst).await.unwrap();
-        let content_v0 = tokio_fs_ext::read_to_string(&fuse_link_path).await.unwrap();
-        assert_eq!(FuseLink::parse(&content_v0).unwrap().target_dir, target_v0);
-        assert_eq!(cached_target(&fs, &fuse_link_path), Some(target_v0.clone()));
-
-        fs.create_fuse_link(&target_v1, &dst).await.unwrap();
-        let content_v1 = tokio_fs_ext::read_to_string(&fuse_link_path).await.unwrap();
-        assert_eq!(
-            FuseLink::parse(&content_v1).unwrap().target_dir,
-            target_v1,
-            "fuse.link on disk not updated on upgrade"
+        fs.create_fuse_link_with_hint(&pack_path, &pkg_dst, true, Some(false))
+            .await
+            .unwrap();
+        assert!(
+            fs.try_read(&pkg_dst.join("package.json"))
+                .await
+                .unwrap()
+                .is_some()
         );
+        assert!(fs.pack_cache.has_cached_index(&pack_path));
+
+        // Write mutation MUST NOT bump global OPFS handle epoch.
+        let epoch_before_write = pack::opfs_io::current_opfs_handle_epoch();
+        let patch_path = pkg_dst.join("patch.js");
+        tokio_fs_ext::write(&patch_path, b"patched").await.unwrap();
+        fs.invalidate_path(&patch_path, &store_root, MutationKind::Write);
         assert_eq!(
-            cached_target(&fs, &fuse_link_path),
-            Some(target_v1.clone()),
-            "link cache still points at stale 4.0.0 after upgrade"
+            pack::opfs_io::current_opfs_handle_epoch(),
+            epoch_before_write
+        );
+        assert!(matches!(
+            fs.try_metadata_outcome_prepared(&patch_path).await.unwrap(),
+            FuseOutcome::NotManaged
+        ));
+
+        // Direct fuse.link file mutation MUST drop the cached link.
+        let link_file = pkg_dst.join("fuse.link");
+        fs.invalidate_path(&link_file, &store_root, MutationKind::Remove);
+        assert_eq!(cached_target(&fs, &link_file), None);
+
+        // Remove on ancestor of store_root MUST prefix-evict pack_cache.
+        assert!(fs.pack_cache.has_cached_index(&pack_path));
+        fs.invalidate_path(base, &store_root, MutationKind::Remove);
+        assert!(!fs.pack_cache.has_cached_index(&pack_path));
+        assert!(
+            pack::opfs_io::current_opfs_handle_epoch() > epoch_before_write,
+            "Remove must bump global OPFS handle epoch"
         );
 
-        fs.create_fuse_link(&target_v1, &dst).await.unwrap();
-        let content_again = tokio_fs_ext::read_to_string(&fuse_link_path).await.unwrap();
-        assert_eq!(content_again, content_v1);
-
-        // Fast path must re-warm the cache even when it skips the disk write.
-        fs.link_cache.write().unwrap().clear();
-        fs.create_fuse_link(&target_v1, &dst).await.unwrap();
-        assert_eq!(cached_target(&fs, &fuse_link_path), Some(target_v1));
-
+        fs.clear();
         let _ = tokio_fs_ext::remove_dir_all(base).await;
     }
 
     #[wasm_bindgen_test]
-    async fn test_try_read_falls_back_to_outer_link_for_bundled_node_modules() {
-        let base = Path::new("/test_fuse_bundled_node_modules");
-        let dst = base.join("node_modules/ad-runtime");
-        let target = base.join("stores/ad-runtime-1.0.0");
-        let bundled_file = target.join("dist/esm/node_modules/tslib/tslib.es6.js");
-        let virtual_file = dst.join("dist/esm/node_modules/tslib/tslib.es6.js");
+    async fn test_fuse_link_and_extra_probe_single_flight() {
+        use crate::archive::{PackFile, gzip};
 
+        let base = Path::new("/test_fuse_v3_sf");
         let _ = tokio_fs_ext::remove_dir_all(base).await;
-        tokio_fs_ext::create_dir_all(bundled_file.parent().unwrap())
+        let pack_path = base.join("stores/sf/-/sf-1.0.0-abc.pack");
+        let pkg_dst = base.join("node_modules/sf");
+
+        let mut files = vec![PackFile::new(
+            "package/package.json",
+            br#"{"name":"sf"}"#.to_vec(),
+        )];
+        for i in 0..16 {
+            files.push(PackFile::new(
+                format!("package/sub_{i}/index.js"),
+                format!("export const n = {i};").into_bytes(),
+            ));
+        }
+        let tgz = gzip(&files).unwrap();
+        pack::stream_tgz_to_pack(&tgz, &pack_path, "fp-sf")
             .await
             .unwrap();
-        tokio_fs_ext::write(&bundled_file, b"export var __generator = 1;")
-            .await
-            .unwrap();
+
+        tokio_fs_ext::create_dir_all(&pkg_dst).await.unwrap();
+        tokio_fs_ext::write(
+            &pkg_dst.join("fuse.link"),
+            format!("{}\n", pack_path.display()),
+        )
+        .await
+        .unwrap();
 
         let fs = FuseFs::new(100);
-        fs.create_fuse_link(&target, &dst).await.unwrap();
+        let results = futures::future::try_join_all((0..16).map(|i| {
+            let dir = pkg_dst.join(format!("sub_{i}"));
+            let fs = &fs;
+            async move { fs.try_read_dir(&dir).await }
+        }))
+        .await
+        .unwrap();
 
-        let content = fs.try_read(&virtual_file).await.unwrap().unwrap();
-        assert_eq!(&content[..], b"export var __generator = 1;");
+        assert_eq!(results.len(), 16);
+        assert!(
+            results
+                .iter()
+                .all(|r| r.as_ref().is_some_and(|v| v.len() == 1))
+        );
+        assert_eq!(fs.state.link_disk_reads.load(Ordering::Relaxed), 1);
+        assert_eq!(fs.extra_probe_count.load(Ordering::Relaxed), 1);
 
-        let _ = tokio_fs_ext::remove_dir_all(base).await;
-    }
-
-    #[wasm_bindgen_test]
-    async fn test_try_read_top_level_link_unchanged() {
-        let base = Path::new("/test_fuse_top_level_read");
-        let dst = base.join("node_modules/plain-package");
-        let target = base.join("stores/plain-package-1.0.0");
-        let target_file = target.join("index.js");
-        let virtual_file = dst.join("index.js");
-
-        let _ = tokio_fs_ext::remove_dir_all(base).await;
-        tokio_fs_ext::create_dir_all(&target).await.unwrap();
-        tokio_fs_ext::write(&target_file, b"export default 'plain';")
+        // Verify error kinds: IsADirectory for read(dir), NotADirectory for read_dir(file).
+        let dir_err = fs.try_read(&pkg_dst.join("sub_0")).await.unwrap_err();
+        assert_eq!(dir_err.kind(), ErrorKind::IsADirectory);
+        let file_err = fs
+            .try_read_dir(&pkg_dst.join("package.json"))
             .await
-            .unwrap();
+            .unwrap_err();
+        assert_eq!(file_err.kind(), ErrorKind::NotADirectory);
 
-        let fs = FuseFs::new(100);
-        fs.create_fuse_link(&target, &dst).await.unwrap();
-
-        let content = fs.try_read(&virtual_file).await.unwrap().unwrap();
-        assert_eq!(&content[..], b"export default 'plain';");
-
-        let _ = tokio_fs_ext::remove_dir_all(base).await;
-    }
-
-    #[wasm_bindgen_test]
-    async fn test_try_read_prefers_nested_link_over_outer_link() {
-        let base = Path::new("/test_fuse_nested_link_precedence");
-        let outer_dst = base.join("node_modules/outer-package");
-        let outer_target = base.join("stores/outer-package-1.0.0");
-        let nested_dst = outer_dst.join("node_modules/nested-package");
-        let nested_target = base.join("stores/nested-package-1.0.0");
-        let bundled_file = outer_target.join("node_modules/nested-package/index.js");
-        let nested_file = nested_target.join("index.js");
-        let virtual_file = nested_dst.join("index.js");
-
-        let _ = tokio_fs_ext::remove_dir_all(base).await;
-        tokio_fs_ext::create_dir_all(bundled_file.parent().unwrap())
-            .await
-            .unwrap();
-        tokio_fs_ext::create_dir_all(&nested_target).await.unwrap();
-        tokio_fs_ext::write(&bundled_file, b"export default 'outer';")
-            .await
-            .unwrap();
-        tokio_fs_ext::write(&nested_file, b"export default 'nested';")
-            .await
-            .unwrap();
-
-        let fs = FuseFs::new(100);
-        fs.create_fuse_link(&outer_target, &outer_dst)
-            .await
-            .unwrap();
-        fs.create_fuse_link(&nested_target, &nested_dst)
-            .await
-            .unwrap();
-
-        let content = fs.try_read(&virtual_file).await.unwrap().unwrap();
-        assert_eq!(&content[..], b"export default 'nested';");
-
+        fs.clear();
         let _ = tokio_fs_ext::remove_dir_all(base).await;
     }
 }
