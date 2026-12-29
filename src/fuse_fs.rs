@@ -25,7 +25,7 @@ use crate::lru::CountLru;
 use crate::pack::{
     self, DEFAULT_PACK_INDEX_CACHE_MAX_BYTES, DEFAULT_SMALL_PACK_CACHE_MAX_BYTES, PackCache,
 };
-use crate::path_util::{absolutize, normalize_rel_path};
+use crate::path_util::{absolutize, is_valid_node_modules_package_dir, normalize_rel_path};
 
 const ROOT_EXTRA_UNKNOWN: u8 = 0;
 const ROOT_EXTRA_FALSE: u8 = 1;
@@ -157,14 +157,51 @@ impl FuseFs {
         self.pack_cache.set_index_cache_max_bytes(max_bytes);
     }
 
+    pub(crate) fn evict_pack(&self, pack_path: &Path) {
+        self.pack_cache.evict_prefix(pack_path);
+    }
+
+    /// Batch-invalidate removed `fuse.link` directories in one lock pass,
+    /// resetting any ancestor package's `root_has_extra` bit so future lookups re-check.
+    pub(crate) fn invalidate_removed_links(&self, removed_fuse_dirs: &[PathBuf]) {
+        if removed_fuse_dirs.is_empty() {
+            return;
+        }
+        self.state.generation.fetch_add(1, Ordering::Release);
+        {
+            let mut links = self.state.links.lock();
+            for dir in removed_fuse_dirs {
+                let fuse_link_path = dir.join("fuse.link");
+                links.insert(fuse_link_path, LinkState::Absent);
+            }
+            links.retain(|fuse_link_path, state| {
+                let Some(fuse_dir) = fuse_link_path.parent() else {
+                    return true;
+                };
+                if let LinkState::Present(entry) = state
+                    && removed_fuse_dirs
+                        .iter()
+                        .any(|removed| removed.starts_with(fuse_dir) && removed != fuse_dir)
+                {
+                    entry
+                        .root_has_extra
+                        .store(ROOT_EXTRA_UNKNOWN, Ordering::Release);
+                }
+                true
+            });
+        }
+        pack::opfs_io::bump_opfs_handle_epoch();
+    }
+
     /// Create a fuse link: write `fuse.link` under `dst` pointing to `target_dir`.
     pub async fn create_fuse_link(&self, target_dir: &Path, dst: &Path) -> Result<()> {
-        self.create_fuse_link_with_hint(target_dir, dst, false, None)
+        self.create_fuse_link_with_hint(target_dir, dst, false, None, false)
             .await
     }
 
-    /// Create a fuse link, optionally skipping the pre-write read on cold install
-    /// and seeding the known `root_has_extra` bit.
+    /// Create a fuse link, optionally skipping the pre-write read on cold install,
+    /// seeding the known `root_has_extra` bit, and allowing legacy loose-file cleanup
+    /// strictly inside validated `node_modules/<pkg>` directories.
     ///
     /// Note: does NOT bump global `generation` because `LinkState` unifies positive
     /// and negative entries under one lock — writes overwrite unconditionally while
@@ -175,6 +212,7 @@ impl FuseFs {
         dst: &Path,
         skip_existing_read: bool,
         root_has_extra: Option<bool>,
+        allow_legacy_cleanup: bool,
     ) -> Result<()> {
         let normalized_dst = normalize_with_cwd(dst);
         let fuse_link_path = normalized_dst.join("fuse.link");
@@ -194,9 +232,11 @@ impl FuseFs {
                     .map(|m| m.is_dir())
                     .unwrap_or(false);
                 if dir_exists {
-                    // Migrating from legacy extracted loose files to `.pack`:
-                    // purge stale direct entries while preserving nested `node_modules/`.
-                    clean_legacy_loose_entries(&normalized_dst).await;
+                    if allow_legacy_cleanup && is_valid_node_modules_package_dir(&normalized_dst) {
+                        // Migrating from legacy extracted loose files to `.pack`:
+                        // purge stale direct entries while preserving nested `node_modules/`.
+                        clean_legacy_loose_entries(&normalized_dst).await;
+                    }
                 } else {
                     tokio_fs_ext::create_dir_all(&normalized_dst).await?;
                 }
@@ -249,10 +289,6 @@ impl FuseFs {
             return Ok(FuseOutcome::NotManaged);
         };
 
-        if !resolved.entry.link.is_pack() {
-            return Ok(FuseOutcome::NotManaged);
-        }
-
         let Some(rel_key) = normalize_rel_path(&resolved.relative) else {
             return Ok(FuseOutcome::NotManaged);
         };
@@ -263,10 +299,28 @@ impl FuseFs {
             ));
         }
 
+        if !resolved.entry.link.is_pack() {
+            let legacy_target = resolved.entry.link.target_dir.join(&rel_key);
+            return match tokio_fs_ext::read(&legacy_target).await {
+                Ok(bytes) => Ok(FuseOutcome::Hit(Bytes::from(bytes))),
+                Err(e) if e.kind() == ErrorKind::NotFound => {
+                    if !self
+                        .ensure_root_has_extra(&resolved.fuse_dir, &resolved.entry)
+                        .await
+                    {
+                        Ok(FuseOutcome::DefiniteNotFound)
+                    } else {
+                        Ok(FuseOutcome::NotManaged)
+                    }
+                }
+                Err(e) => Err(e),
+            };
+        }
+
         let pack_path = &resolved.entry.link.target_dir;
         let index = self.pack_cache.get_or_load_index(pack_path).await?;
-        if let Some((off, len)) = index.find_file(&rel_key) {
-            let bytes = self.pack_cache.read_entry(pack_path, off, len).await?;
+        if let Some(span) = index.find_file(&rel_key) {
+            let bytes = self.pack_cache.read_entry(pack_path, span).await?;
             return Ok(FuseOutcome::Hit(bytes));
         }
         if index.has_dir(&rel_key) {
@@ -292,42 +346,68 @@ impl FuseFs {
             return Ok(FuseOutcome::NotManaged);
         };
 
-        if !resolved.entry.link.is_pack() {
-            return Ok(FuseOutcome::NotManaged);
-        }
-
         let Some(rel_key) = normalize_rel_path(&resolved.relative) else {
             return Ok(FuseOutcome::NotManaged);
         };
-        let pack_path = &resolved.entry.link.target_dir;
-        let index = self.pack_cache.get_or_load_index(pack_path).await?;
-
-        if index.find_file(&rel_key).is_some() {
-            return Err(Error::new(
-                ErrorKind::NotADirectory,
-                format!("not a directory: {}", prepared.display()),
-            ));
-        }
-        let Some(children) = index.dir_children(&rel_key) else {
-            if !self
-                .ensure_root_has_extra(&resolved.fuse_dir, &resolved.entry)
-                .await
-            {
-                return Ok(FuseOutcome::DefiniteNotFound);
+        let target_entries: Vec<DirEntry> = if !resolved.entry.link.is_pack() {
+            let legacy_dir = if rel_key.is_empty() {
+                resolved.entry.link.target_dir.clone()
+            } else {
+                resolved.entry.link.target_dir.join(&rel_key)
+            };
+            match read_dir_direct(&legacy_dir).await {
+                Ok(entries) => entries
+                    .into_iter()
+                    .filter_map(|e| {
+                        let name = e.file_name();
+                        let ft = e.file_type().ok()?;
+                        // Remap entry paths back to the project's virtual location
+                        // so callers never see shared `/stores/...` paths.
+                        Some(DirEntry::new(prepared.join(&name), name, ft))
+                    })
+                    .collect(),
+                Err(e) if e.kind() == ErrorKind::NotFound => {
+                    if !self
+                        .ensure_root_has_extra(&resolved.fuse_dir, &resolved.entry)
+                        .await
+                    {
+                        return Ok(FuseOutcome::DefiniteNotFound);
+                    }
+                    return Ok(FuseOutcome::NotManaged);
+                }
+                Err(e) => return Err(e),
             }
-            return Ok(FuseOutcome::NotManaged);
+        } else {
+            let pack_path = &resolved.entry.link.target_dir;
+            let index = self.pack_cache.get_or_load_index(pack_path).await?;
+
+            if index.find_file(&rel_key).is_some() {
+                return Err(Error::new(
+                    ErrorKind::NotADirectory,
+                    format!("not a directory: {}", prepared.display()),
+                ));
+            }
+            let Some(children) = index.dir_children(&rel_key) else {
+                if !self
+                    .ensure_root_has_extra(&resolved.fuse_dir, &resolved.entry)
+                    .await
+                {
+                    return Ok(FuseOutcome::DefiniteNotFound);
+                }
+                return Ok(FuseOutcome::NotManaged);
+            };
+            children
+                .into_iter()
+                .map(|(name, is_dir)| {
+                    let ft = if is_dir {
+                        FileType::Directory
+                    } else {
+                        FileType::File
+                    };
+                    DirEntry::new(prepared.join(name), OsString::from(name), ft)
+                })
+                .collect()
         };
-        let target_entries: Vec<DirEntry> = children
-            .into_iter()
-            .map(|(name, is_dir)| {
-                let ft = if is_dir {
-                    FileType::Directory
-                } else {
-                    FileType::File
-                };
-                DirEntry::new(prepared.join(name), OsString::from(name), ft)
-            })
-            .collect();
 
         if !self
             .ensure_root_has_extra(&resolved.fuse_dir, &resolved.entry)
@@ -376,13 +456,32 @@ impl FuseFs {
             return Ok(FuseOutcome::NotManaged);
         };
 
-        if !resolved.entry.link.is_pack() {
-            return Ok(FuseOutcome::NotManaged);
-        }
-
         let Some(rel_key) = normalize_rel_path(&resolved.relative) else {
             return Ok(FuseOutcome::NotManaged);
         };
+        if !resolved.entry.link.is_pack() {
+            let legacy_target = if rel_key.is_empty() {
+                resolved.entry.link.target_dir.clone()
+            } else {
+                resolved.entry.link.target_dir.join(&rel_key)
+            };
+            return match tokio_fs_ext::metadata(&legacy_target).await {
+                Ok(meta) => Ok(FuseOutcome::Hit(meta)),
+                Err(e) if e.kind() == ErrorKind::NotFound => {
+                    if rel_key.is_empty()
+                        || self
+                            .ensure_root_has_extra(&resolved.fuse_dir, &resolved.entry)
+                            .await
+                    {
+                        Ok(FuseOutcome::NotManaged)
+                    } else {
+                        Ok(FuseOutcome::DefiniteNotFound)
+                    }
+                }
+                Err(e) => Err(e),
+            };
+        }
+
         if rel_key.is_empty() {
             return Ok(FuseOutcome::Hit(Metadata::new(
                 FileType::Directory,
@@ -400,10 +499,10 @@ impl FuseFs {
                 None,
             )));
         }
-        if let Some((_, len)) = index.find_file(&rel_key) {
+        if let Some(span) = index.find_file(&rel_key) {
             return Ok(FuseOutcome::Hit(Metadata::new(
                 FileType::File,
-                len as u64,
+                span.len as u64,
                 None,
             )));
         }
@@ -722,6 +821,13 @@ async fn read_dir_direct(path: &Path) -> Result<Vec<DirEntry>> {
 /// nested `node_modules/` directories (which may already contain concurrent
 /// child packages) and `fuse.link`.
 async fn clean_legacy_loose_entries(dir: &Path) {
+    if !is_valid_node_modules_package_dir(dir) {
+        tracing::warn!(
+            "refusing legacy loose-entry cleanup outside node_modules package dir: {}",
+            dir.display()
+        );
+        return;
+    }
     let Ok(entries) = read_dir_direct(dir).await else {
         return;
     };
@@ -844,7 +950,7 @@ mod tests {
             .unwrap();
 
         let fs = FuseFs::new(100);
-        fs.create_fuse_link_with_hint(&pack_path, &pkg_a_dst, false, None)
+        fs.create_fuse_link_with_hint(&pack_path, &pkg_a_dst, false, None, true)
             .await
             .unwrap();
 
@@ -906,7 +1012,7 @@ mod tests {
             .unwrap();
 
         let fs = FuseFs::new(100);
-        fs.create_fuse_link_with_hint(&pack_path, &pkg_dst, true, Some(false))
+        fs.create_fuse_link_with_hint(&pack_path, &pkg_dst, true, Some(false), false)
             .await
             .unwrap();
         assert!(

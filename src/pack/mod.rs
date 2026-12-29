@@ -3,7 +3,7 @@
 //! Layout (`PACK_VERSION = 1`, zero fixed padding, single-pass streamed write):
 //! - `[0 .. index_offset)`             Payload (uncompressed file bytes)
 //! - `[index_offset .. meta_offset)`   Compact Binary Index (sorted UTF-8 arena)
-//! - `[meta_offset .. trailer_start)`  Meta (`u16 fp_len | utf8 fingerprint`)
+//! - `[meta_offset .. trailer_start)`  Meta (`u16 fp_len | utf8 fingerprint | u32 payload_crc32`)
 //! - `[file_size - 48 .. file_size)`   48B Fixed Trailer (atomic commit point)
 
 pub(crate) mod format;

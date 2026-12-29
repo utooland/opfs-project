@@ -18,7 +18,7 @@ use crate::error::OpfsError;
 use crate::fuse_fs::FuseFs;
 use crate::pack::{self, PackWriteError};
 use crate::package_lock::{LockPackage, PackageLock};
-use crate::path_util::absolutize;
+use crate::path_util::{absolutize, is_valid_lockfile_target};
 use crate::store::Store;
 
 pub(crate) const DEFAULT_MAX_CONCURRENT_EXTRACTS: usize = 4;
@@ -212,12 +212,22 @@ fn should_skip_platform_binary(pkg: &LockPackage) -> bool {
 fn collect_package_groups(
     lock: &PackageLock,
     omit: &[OmitType],
-) -> (HashMap<String, PackageGroup>, HashSet<String>) {
+) -> (HashMap<String, PackageGroup>, HashSet<String>, Vec<String>) {
     let mut groups: HashMap<String, PackageGroup> = HashMap::new();
     let mut nested_parent_paths: HashSet<String> = HashSet::new();
+    let mut omitted_target_paths: Vec<String> = Vec::new();
+    let mut active_keys: HashSet<String> = HashSet::new();
 
     for (path, pkg) in lock.packages.iter().filter(|(p, _)| !p.is_empty()) {
+        if pkg.link == Some(true) {
+            continue;
+        }
+        if !is_valid_lockfile_target(path) {
+            tracing::warn!("skipping non-dependency lockfile target: {path}");
+            continue;
+        }
         if should_omit(pkg, omit) || should_skip_platform_binary(pkg) {
+            omitted_target_paths.push(path.clone());
             continue;
         }
 
@@ -237,6 +247,7 @@ fn collect_package_groups(
             }
         };
 
+        active_keys.insert(path.clone());
         groups
             .entry(tgz_url.clone())
             .or_insert_with(|| PackageGroup {
@@ -251,7 +262,73 @@ fn collect_package_groups(
             .push(path.clone());
     }
 
-    (groups, nested_parent_paths)
+    omitted_target_paths.retain(|p| !active_keys.contains(p));
+    (groups, nested_parent_paths, omitted_target_paths)
+}
+
+async fn try_remove_empty_parent_dirs(cwd: &Path, start: &Path) {
+    let mut current = start.parent().map(Path::to_path_buf);
+    while let Some(dir) = current {
+        if dir == cwd || !dir.starts_with(cwd) {
+            break;
+        }
+        let name = dir
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if !name.starts_with('@') && name != "node_modules" {
+            break;
+        }
+        if tokio_fs_ext::remove_dir(&dir).await.is_err() {
+            break;
+        }
+        current = dir.parent().map(Path::to_path_buf);
+    }
+}
+
+async fn prune_omitted_targets(
+    fuse: &FuseFs,
+    cwd: &Path,
+    omitted_targets: &[String],
+    active_abs_targets: &HashSet<PathBuf>,
+    is_cold_root_nm: bool,
+) {
+    if omitted_targets.is_empty() {
+        return;
+    }
+
+    let mut candidates: Vec<(usize, PathBuf)> = omitted_targets
+        .iter()
+        .filter(|target| !(is_cold_root_nm && target.starts_with("node_modules/")))
+        .filter_map(|target| {
+            let dst = absolutize(Path::new(target), cwd);
+            if active_abs_targets.contains(&dst) {
+                return None;
+            }
+            let depth = dst.components().count();
+            Some((depth, dst))
+        })
+        .collect();
+
+    // Remove deeper nested dependencies before their parent package directories.
+    candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+
+    let mut removed_dirs: Vec<PathBuf> = Vec::new();
+    for (_, dst) in candidates {
+        let fuse_link_path = dst.join("fuse.link");
+        if tokio_fs_ext::metadata(&fuse_link_path).await.is_err() {
+            continue;
+        }
+        if tokio_fs_ext::remove_file(&fuse_link_path).await.is_ok() {
+            removed_dirs.push(dst.clone());
+            // Non-recursive remove: keeps any user-created files or nested deps intact.
+            if tokio_fs_ext::remove_dir(&dst).await.is_ok() {
+                try_remove_empty_parent_dirs(cwd, &dst).await;
+            }
+        }
+    }
+
+    fuse.invalidate_removed_links(&removed_dirs);
 }
 
 // ── public entry point ───────────────────────────────────────────────────
@@ -264,18 +341,40 @@ pub(crate) async fn install(
     opts: &InstallOptions,
     ctx: &InstallContext,
 ) -> Result<(), OpfsError> {
-    let (groups, nested_parent_paths) = collect_package_groups(lock, &opts.omit);
-    if groups.is_empty() {
+    let (groups, nested_parent_paths, omitted_target_paths) =
+        collect_package_groups(lock, &opts.omit);
+    if groups.is_empty() && omitted_target_paths.is_empty() {
         return Ok(());
     }
 
     let max_downloads = ctx.max_concurrent_downloads.max(1);
     let max_extracts = ctx.max_concurrent_extracts.max(1);
     let pipeline_concurrency = max_downloads.max(max_extracts);
-    let is_cold_node_modules = tokio_fs_ext::metadata(Path::new("node_modules"))
+    let is_cold_node_modules = tokio_fs_ext::metadata(&ctx.cwd.join("node_modules"))
         .await
         .is_err();
     let is_cold_store = tokio_fs_ext::metadata(store.root()).await.is_err();
+
+    let active_abs_targets: HashSet<PathBuf> = groups
+        .values()
+        .flat_map(|g| {
+            g.target_paths
+                .iter()
+                .map(|t| absolutize(Path::new(t), &ctx.cwd))
+        })
+        .collect();
+    prune_omitted_targets(
+        fuse,
+        &ctx.cwd,
+        &omitted_target_paths,
+        &active_abs_targets,
+        is_cold_node_modules,
+    )
+    .await;
+
+    if groups.is_empty() {
+        return Ok(());
+    }
 
     let download_sem = Semaphore::new(max_downloads);
     let extract_sem = Semaphore::new(max_extracts);
@@ -352,15 +451,10 @@ pub(crate) fn is_retryable_download_error(err: &OpfsError) -> bool {
 }
 
 async fn cleanup_legacy_store_artifacts(legacy_tgz: &Path) {
+    // Only delete the legacy `.tgz` archive; keep shared extracted directories and
+    // `._resolved` sentinels intact so other projects on the same origin that have
+    // not reinstalled yet can continue reading through legacy directory fuse links.
     let _ = tokio_fs_ext::remove_file(legacy_tgz).await;
-    if legacy_tgz.extension().and_then(|e| e.to_str()) == Some("tgz") {
-        let legacy_extracted = legacy_tgz.with_extension("");
-        if legacy_extracted != legacy_tgz {
-            let _ = tokio_fs_ext::remove_dir_all(&legacy_extracted).await;
-            let sentinel = PathBuf::from(format!("{}._resolved", legacy_extracted.display()));
-            let _ = tokio_fs_ext::remove_file(&sentinel).await;
-        }
-    }
 }
 
 async fn try_migrate_legacy_tgz(
@@ -576,6 +670,7 @@ async fn install_package_group_to_pack(
 
             match write_res {
                 Ok(()) => {
+                    fuse.evict_pack(&pack_path);
                     if !has_hash {
                         if let Some(parent) = ref_path.parent() {
                             let _ = tokio_fs_ext::create_dir_all(parent).await;
@@ -587,8 +682,23 @@ async fn install_package_group_to_pack(
                     written_path = Some(pack_path);
                     break;
                 }
+                Err(PackWriteError::RejectedArchive(source)) => {
+                    let err = OpfsError::Other(format!(
+                        "rejected archive for {}@{} (url={}, path={}, current_bytes=Some({bytes_len}), targets={}, was_fresh=true): {source}",
+                        group.name,
+                        group.version,
+                        group.tgz_url,
+                        pack_path.display(),
+                        group.target_paths.len(),
+                    ));
+                    tracing::warn!(
+                        "non-retryable rejected archive for {}@{}: {source}",
+                        group.name,
+                        group.version
+                    );
+                    return Err(err);
+                }
                 Err(PackWriteError::InvalidArchive(source)) => {
-                    let is_hard_reject = source.kind() == std::io::ErrorKind::InvalidInput;
                     let err = OpfsError::Other(format!(
                         "extract tgz failed for {}@{} (url={}, path={}, current_bytes=Some({bytes_len}), targets={}, was_fresh=true): {source}",
                         group.name,
@@ -597,14 +707,6 @@ async fn install_package_group_to_pack(
                         pack_path.display(),
                         group.target_paths.len(),
                     ));
-                    if is_hard_reject {
-                        tracing::warn!(
-                            "non-retryable invalid archive for {}@{}: {source}",
-                            group.name,
-                            group.version
-                        );
-                        return Err(err);
-                    }
                     tracing::warn!(
                         "invalid archive attempt {}/{max_attempts} for {}@{}: {source}",
                         attempt + 1,
@@ -669,7 +771,7 @@ async fn create_fuse_links(
         } else {
             None
         };
-        fuse.create_fuse_link_with_hint(target_path, &dst, skip_read, root_has_extra)
+        fuse.create_fuse_link_with_hint(target_path, &dst, skip_read, root_has_extra, true)
             .await
             .map_err(|e| OpfsError::Other(format!("fuse link for {target}: {e}")))?;
         Ok::<_, OpfsError>(())
@@ -758,16 +860,18 @@ mod tests {
             }
         }"#;
         let lock = PackageLock::from_json(json).unwrap();
-        let (all, nested) = collect_package_groups(&lock, &[]);
+        let (all, nested, _) = collect_package_groups(&lock, &[]);
         assert!(nested.contains("node_modules/outer"));
         assert!(!all.contains_key("https://r/native.tgz"));
         assert_eq!(all.len(), 3);
 
-        let (no_dev, _) = collect_package_groups(&lock, &[OmitType::Dev]);
+        let (no_dev, _, omitted_dev) = collect_package_groups(&lock, &[OmitType::Dev]);
         assert_eq!(
             no_dev["https://r/shared.tgz"].target_paths,
             vec!["node_modules/shared-prod"]
         );
+        assert!(omitted_dev.contains(&"node_modules/shared-dev".to_string()));
+        assert!(omitted_dev.contains(&"node_modules/dev-opt-native".to_string()));
     }
 
     #[wasm_bindgen_test]
@@ -873,10 +977,173 @@ mod tests {
                 .as_ref(),
             b"MIGRATED_FROM_TGZ"
         );
-        // Legacy store artifacts must be cleaned up after successful conversion.
+        // Only the legacy `.tgz` archive is removed; shared extracted directory &
+        // `._resolved` sentinel stay intact for unmigrated projects on the same origin.
         assert!(tokio_fs_ext::metadata(&legacy_tgz).await.is_err());
-        assert!(tokio_fs_ext::metadata(&legacy_dir).await.is_err());
-        assert!(tokio_fs_ext::metadata(&legacy_sentinel).await.is_err());
+        assert!(tokio_fs_ext::metadata(&legacy_dir).await.is_ok());
+        assert!(tokio_fs_ext::metadata(&legacy_sentinel).await.is_ok());
+
+        // Project A still using a 0.2.12 directory fuse.link can keep reading the shared
+        // extracted directory without reinstalling, and readdir must not leak `/stores`.
+        let proj_a_cwd = base.join("proj-a");
+        let proj_a_pkg = proj_a_cwd.join("node_modules/pkg-legacy");
+        tokio_fs_ext::create_dir_all(&proj_a_pkg).await.unwrap();
+        tokio_fs_ext::write(
+            proj_a_pkg.join("fuse.link"),
+            format!("{}\n", legacy_dir.display()),
+        )
+        .await
+        .unwrap();
+        let fuse_a = FuseFs::new(100);
+        assert_eq!(
+            fuse_a
+                .try_read(&proj_a_pkg.join("index.js"))
+                .await
+                .unwrap()
+                .unwrap()
+                .as_ref(),
+            b"OLD_EXTRACTED"
+        );
+        let dir_entries = fuse_a.try_read_dir(&proj_a_pkg).await.unwrap().unwrap();
+        assert!(
+            dir_entries
+                .iter()
+                .all(|e| !e.path().starts_with(&store_root)),
+            "legacy readdir must remap paths to project virtual dir"
+        );
+        assert!(dir_entries.iter().any(|e| e.file_name() == "index.js"));
+        assert!(
+            fuse_a
+                .try_metadata(&proj_a_pkg.join("index.js"))
+                .await
+                .unwrap()
+                .unwrap()
+                .is_file()
+        );
+        fuse_a.clear();
+
+        // Workspace source directory protection: lockfile entry targeting `packages/demo`
+        // must NOT delete workspace files or write `fuse.link`.
+        let ws_demo = cwd.join("packages/demo");
+        tokio_fs_ext::create_dir_all(ws_demo.join("src"))
+            .await
+            .unwrap();
+        tokio_fs_ext::write(ws_demo.join("src/index.ts"), b"export const ws = 1;")
+            .await
+            .unwrap();
+        tokio_fs_ext::write(ws_demo.join("package.json"), br#"{"name":"demo"}"#)
+            .await
+            .unwrap();
+        let ws_lock = PackageLock::from_json(&format!(
+            r#"{{
+                "name": "proj",
+                "version": "1.0.0",
+                "lockfileVersion": 3,
+                "requires": true,
+                "packages": {{
+                    "": {{ "name": "proj", "version": "1.0.0" }},
+                    "packages/demo": {{ "version": "1.0.0", "resolved": "{tgz_url}" }}
+                }}
+            }}"#
+        ))
+        .unwrap();
+        install(&store, &fuse, &ws_lock, &InstallOptions::default(), &ctx)
+            .await
+            .unwrap();
+        assert_eq!(
+            tokio_fs_ext::read(ws_demo.join("src/index.ts"))
+                .await
+                .unwrap(),
+            b"export const ws = 1;"
+        );
+        assert!(
+            tokio_fs_ext::metadata(ws_demo.join("fuse.link"))
+                .await
+                .is_err()
+        );
+
+        // Warm omit with ONLY dev deps (groups.is_empty() after omit) must still prune `fuse.link`.
+        let dev_tgz_url = "https://example.invalid/dev-only/-/dev-only-1.0.0.tgz";
+        let dev_legacy_tgz = store.tgz_path("@s/dev-only", dev_tgz_url);
+        let dev_bytes = gzip(&[PackFile::new("package/index.js", b"DEV_ONLY".to_vec())]).unwrap();
+        tokio_fs_ext::create_dir_all(dev_legacy_tgz.parent().unwrap())
+            .await
+            .unwrap();
+        tokio_fs_ext::write(&dev_legacy_tgz, &dev_bytes)
+            .await
+            .unwrap();
+        let nested_legacy_tgz = store.tgz_path("nested-dev", dev_tgz_url);
+        tokio_fs_ext::create_dir_all(nested_legacy_tgz.parent().unwrap())
+            .await
+            .unwrap();
+        tokio_fs_ext::write(&nested_legacy_tgz, &dev_bytes)
+            .await
+            .unwrap();
+        let dev_only_lock = PackageLock::from_json(&format!(
+            r#"{{
+                "name": "proj",
+                "version": "1.0.0",
+                "lockfileVersion": 3,
+                "requires": true,
+                "packages": {{
+                    "": {{ "name": "proj", "version": "1.0.0" }},
+                    "node_modules/@s/dev-only": {{
+                        "version": "1.0.0",
+                        "dev": true,
+                        "resolved": "{dev_tgz_url}"
+                    }},
+                    "node_modules/@s/dev-only/node_modules/nested-dev": {{
+                        "version": "1.0.0",
+                        "dev": true,
+                        "resolved": "{dev_tgz_url}"
+                    }}
+                }}
+            }}"#
+        ))
+        .unwrap();
+        install(
+            &store,
+            &fuse,
+            &dev_only_lock,
+            &InstallOptions::default(),
+            &ctx,
+        )
+        .await
+        .unwrap();
+        assert!(
+            fuse.try_read(&cwd.join("node_modules/@s/dev-only/index.js"))
+                .await
+                .unwrap()
+                .is_some()
+        );
+        install(
+            &store,
+            &fuse,
+            &dev_only_lock,
+            &InstallOptions {
+                omit: vec![OmitType::Dev],
+                ..InstallOptions::default()
+            },
+            &ctx,
+        )
+        .await
+        .unwrap();
+        assert!(
+            fuse.try_read(&cwd.join("node_modules/@s/dev-only/index.js"))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            tokio_fs_ext::metadata(cwd.join("node_modules/@s/dev-only"))
+                .await
+                .is_err()
+        );
+        assert!(
+            tokio_fs_ext::metadata(cwd.join("node_modules/@s"))
+                .await
+                .is_err()
+        );
 
         fuse.clear();
         let _ = tokio_fs_ext::remove_dir_all(base).await;

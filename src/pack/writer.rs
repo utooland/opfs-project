@@ -7,7 +7,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Duration;
 
-use flate2::read::GzDecoder;
+use flate2::bufread::MultiGzDecoder;
 use js_sys::{Date, Math, Reflect, TypeError, Uint8Array};
 use tar::Archive;
 use wasm_bindgen::{JsCast, JsValue};
@@ -19,11 +19,12 @@ use web_sys::{
 
 use crate::pack::cache::has_valid_pack;
 use crate::pack::format::{
-    PACK_TRAILER_LEN, PACK_VALIDITY_TAIL_BYTES, TrailerBounds, decode_meta, encode_compact_index,
+    PACK_TAIL_READ_BYTES, PACK_TRAILER_LEN, TrailerBounds, decode_meta, encode_compact_index,
     encode_meta, encode_trailer, normalize_tar_entry_path, parse_trailer,
 };
 use crate::pack::opfs_io::{
-    open_dir_handle, open_file_handle, opfs_err, remove_thread_local_file_cache, virtualize_path,
+    bump_opfs_handle_epoch, open_dir_handle, open_file_handle, opfs_err,
+    remove_thread_local_file_cache, virtualize_path,
 };
 
 const PACK_WRITE_MIN_CHUNK_BYTES: usize = 64 * 1024;
@@ -39,7 +40,11 @@ static MOVE_SUPPORT: AtomicU8 = AtomicU8::new(MOVE_UNKNOWN);
 
 #[derive(Debug)]
 pub(crate) enum PackWriteError {
+    /// Corrupt/truncated gzip or tar stream (retryable on transient transfer corruption).
     InvalidArchive(io::Error),
+    /// Permanently rejected archive (Zip-Slip traversal or >4 GiB entry; never retry).
+    RejectedArchive(io::Error),
+    /// OPFS storage I/O error.
     Io(io::Error),
 }
 
@@ -387,6 +392,7 @@ pub(crate) async fn stream_tgz_to_pack(
         Ok(()) => {
             remove_thread_local_file_cache(&tmp_path);
             remove_thread_local_file_cache(pack_path);
+            bump_opfs_handle_epoch();
             cleanup_stale_orphan_tmps(parent, final_name).await;
             Ok(())
         }
@@ -466,11 +472,19 @@ pub(crate) async fn write_pack_in_place(
         .map_err(PackWriteError::Io)?;
 
     let res = stream_entries_into_handle(tgz_bytes, fingerprint, &guard, staging_cap);
+    if res.is_err() {
+        // Leave file visibly invalid before releasing the exclusive lock so concurrent
+        // readers/writers never mistake partial bytes for a valid pack.
+        let _ = guard.get().truncate_with_u32(0);
+    }
     guard.close();
     remove_thread_local_file_cache(pack_path);
+    bump_opfs_handle_epoch();
 
     if let Err(err) = res {
-        remove_file_quiet(pack_path).await;
+        if !has_valid_pack(pack_path, fingerprint).await {
+            remove_file_quiet(pack_path).await;
+        }
         return Err(err);
     }
     Ok(())
@@ -513,7 +527,20 @@ fn verify_pack_via_sync_handle(handle: &FileSystemSyncAccessHandle, expected_fp:
         Ok(buf)
     };
 
-    let tail_start = file_size.saturating_sub(PACK_VALIDITY_TAIL_BYTES);
+    let hash_range_from_handle = |start: u64, end: u64, hasher: &mut crc32fast::Hasher| -> bool {
+        let mut pos = start;
+        while pos < end {
+            let chunk_len = ((end - pos) as usize).min(64 * 1024);
+            let Ok(chunk) = read_from_handle(pos, chunk_len) else {
+                return false;
+            };
+            hasher.update(&chunk);
+            pos += chunk_len as u64;
+        }
+        true
+    };
+
+    let tail_start = file_size.saturating_sub(PACK_TAIL_READ_BYTES);
     let tail_len = (file_size - tail_start) as usize;
     let Ok(tail) = read_from_handle(tail_start, tail_len) else {
         return false;
@@ -524,7 +551,7 @@ fn verify_pack_via_sync_handle(handle: &FileSystemSyncAccessHandle, expected_fp:
     };
     let trailer_start = file_size - PACK_TRAILER_LEN;
 
-    let fp = if bounds.meta_offset >= tail_start {
+    let meta = if bounds.meta_offset >= tail_start {
         let s = (bounds.meta_offset - tail_start) as usize;
         let e = (trailer_start - tail_start) as usize;
         decode_meta(&tail[s..e], bounds)
@@ -535,7 +562,48 @@ fn verify_pack_via_sync_handle(handle: &FileSystemSyncAccessHandle, expected_fp:
         decode_meta(&fetched, bounds)
     };
 
-    fp.is_ok_and(|val| val.as_ref() == expected_fp)
+    let Ok(meta) = meta else {
+        return false;
+    };
+    if meta.fingerprint.as_ref() != expected_fp {
+        return false;
+    }
+
+    let index_crc = if bounds.index_offset >= tail_start {
+        let s = (bounds.index_offset - tail_start) as usize;
+        let e = (bounds.meta_offset - tail_start) as usize;
+        crc32fast::hash(&tail[s..e])
+    } else {
+        let mut hasher = crc32fast::Hasher::new();
+        let prefix_end = tail_start.min(bounds.meta_offset);
+        if !hash_range_from_handle(bounds.index_offset, prefix_end, &mut hasher) {
+            return false;
+        }
+        if bounds.meta_offset > tail_start {
+            let overlap_end = (bounds.meta_offset - tail_start) as usize;
+            hasher.update(&tail[..overlap_end]);
+        }
+        hasher.finalize()
+    };
+    if index_crc != bounds.index_crc32 {
+        return false;
+    }
+
+    let payload_crc = if tail_start == 0 {
+        crc32fast::hash(&tail[..bounds.index_offset as usize])
+    } else {
+        let mut hasher = crc32fast::Hasher::new();
+        let stream_end = tail_start.min(bounds.index_offset);
+        if !hash_range_from_handle(0, stream_end, &mut hasher) {
+            return false;
+        }
+        if bounds.index_offset > tail_start {
+            let overlap_end = (bounds.index_offset - tail_start) as usize;
+            hasher.update(&tail[..overlap_end]);
+        }
+        hasher.finalize()
+    };
+    payload_crc == meta.payload_crc32
 }
 
 fn stream_entries_into_handle(
@@ -544,61 +612,81 @@ fn stream_entries_into_handle(
     guard: &SyncHandleGuard,
     staging_cap: usize,
 ) -> Result<(), PackWriteError> {
-    let gz = GzDecoder::new(tgz_bytes);
+    let gz = MultiGzDecoder::new(tgz_bytes);
     let mut archive = Archive::new(gz);
     let mut writer = PackWriter::new(guard, staging_cap);
 
-    let mut files: BTreeMap<String, (u64, u32)> = BTreeMap::new();
+    let mut files: BTreeMap<String, (u64, u32, u32)> = BTreeMap::new();
     let mut explicit_dirs: BTreeSet<String> = BTreeSet::new();
     let mut read_buf = vec![0u8; 64 * 1024];
+    let mut payload_hasher = crc32fast::Hasher::new();
 
-    let entries = archive.entries().map_err(PackWriteError::InvalidArchive)?;
-    for entry_result in entries {
-        let mut entry = entry_result.map_err(PackWriteError::InvalidArchive)?;
-        let entry_type = entry.header().entry_type();
-        let is_dir = entry_type.is_dir();
+    {
+        let entries = archive.entries().map_err(PackWriteError::InvalidArchive)?;
+        for entry_result in entries {
+            let mut entry = entry_result.map_err(PackWriteError::InvalidArchive)?;
+            let entry_type = entry.header().entry_type();
+            let is_dir = entry_type.is_dir();
 
-        if !is_dir && !entry_type.is_file() {
-            continue;
-        }
-
-        let path = entry
-            .path()
-            .map_err(PackWriteError::InvalidArchive)?
-            .to_path_buf();
-        let Some(rel_path) =
-            normalize_tar_entry_path(&path, is_dir).map_err(PackWriteError::InvalidArchive)?
-        else {
-            continue;
-        };
-
-        if is_dir {
-            explicit_dirs.insert(rel_path);
-            continue;
-        }
-
-        let entry_offset = writer.total_written();
-        let mut entry_len: u64 = 0;
-        loop {
-            let n = entry
-                .read(&mut read_buf)
-                .map_err(PackWriteError::InvalidArchive)?;
-            if n == 0 {
-                break;
+            if !is_dir && !entry_type.is_file() {
+                continue;
             }
-            writer
-                .write_all(&read_buf[..n])
-                .map_err(PackWriteError::Io)?;
-            entry_len += n as u64;
-        }
 
-        let entry_len_u32 = u32::try_from(entry_len).map_err(|_| {
-            PackWriteError::InvalidArchive(Error::new(
-                ErrorKind::InvalidInput,
-                format!("tar entry exceeds 4 GiB limit: {rel_path}"),
-            ))
-        })?;
-        files.insert(rel_path, (entry_offset, entry_len_u32));
+            let path = entry
+                .path()
+                .map_err(PackWriteError::InvalidArchive)?
+                .to_path_buf();
+            let Some(rel_path) =
+                normalize_tar_entry_path(&path, is_dir).map_err(PackWriteError::RejectedArchive)?
+            else {
+                continue;
+            };
+
+            if is_dir {
+                explicit_dirs.insert(rel_path);
+                continue;
+            }
+
+            let entry_offset = writer.total_written();
+            let mut entry_len: u64 = 0;
+            let mut entry_hasher = crc32fast::Hasher::new();
+            loop {
+                let n = entry
+                    .read(&mut read_buf)
+                    .map_err(PackWriteError::InvalidArchive)?;
+                if n == 0 {
+                    break;
+                }
+                let slice = &read_buf[..n];
+                writer.write_all(slice).map_err(PackWriteError::Io)?;
+                payload_hasher.update(slice);
+                entry_hasher.update(slice);
+                entry_len += n as u64;
+            }
+
+            let entry_len_u32 = u32::try_from(entry_len).map_err(|_| {
+                PackWriteError::RejectedArchive(Error::new(
+                    ErrorKind::InvalidInput,
+                    format!("tar entry exceeds 4 GiB limit: {rel_path}"),
+                ))
+            })?;
+            files.insert(
+                rel_path,
+                (entry_offset, entry_len_u32, entry_hasher.finalize()),
+            );
+        }
+    }
+
+    // Drain the MultiGzDecoder to EOF so flate2 validates the gzip CRC32/ISIZE trailer(s)
+    // and rejects trailing garbage before we commit the pack index/meta/trailer.
+    let mut gz = archive.into_inner();
+    loop {
+        let n = gz
+            .read(&mut read_buf)
+            .map_err(PackWriteError::InvalidArchive)?;
+        if n == 0 {
+            break;
+        }
     }
 
     let index_offset = writer.total_written();
@@ -608,7 +696,8 @@ fn stream_entries_into_handle(
     writer.write_all(&index_bytes).map_err(PackWriteError::Io)?;
 
     let meta_offset = index_offset + index_len;
-    let meta_bytes = encode_meta(fingerprint).map_err(PackWriteError::Io)?;
+    let meta_bytes =
+        encode_meta(fingerprint, payload_hasher.finalize()).map_err(PackWriteError::Io)?;
     let meta_len = meta_bytes.len() as u64;
     let meta_crc32 = crc32fast::hash(&meta_bytes);
     writer.write_all(&meta_bytes).map_err(PackWriteError::Io)?;
@@ -729,14 +818,28 @@ mod tests {
             !idx.has_dir("package"),
             "top-level package/ must be stripped"
         );
-        let (off, len) = idx.find_file("package.json").unwrap();
+        let span = idx.find_file("package.json").unwrap();
         assert_eq!(
-            cache
-                .read_entry(&small_path, off, len)
-                .await
-                .unwrap()
-                .as_ref(),
+            cache.read_entry(&small_path, span).await.unwrap().as_ref(),
             br#"{"name":"s"}"#
+        );
+
+        // Corrupt a single payload byte while keeping trailer, meta, and index intact:
+        // has_valid_pack (7A) detects it immediately, and read_entry refuses dirty bytes & deletes the pack.
+        let mut raw_payload_bad = tokio_fs_ext::read(&small_path).await.unwrap();
+        raw_payload_bad[span.offset as usize] ^= 0x01;
+        let corrupt_payload_path = base.join("small-corrupt-payload.pack");
+        tokio_fs_ext::write(&corrupt_payload_path, &raw_payload_bad)
+            .await
+            .unwrap();
+        assert!(!has_valid_pack(&corrupt_payload_path, "fp-s").await);
+        assert!(
+            cache.read_entry(&corrupt_payload_path, span).await.is_err(),
+            "read_entry must reject corrupted payload bytes"
+        );
+        assert!(
+            tokio_fs_ext::metadata(&corrupt_payload_path).await.is_err(),
+            "read_entry must delete corrupted pack file"
         );
 
         // Large pack > 32 KiB: payload read via range, index loads once for 16 concurrent callers.
@@ -761,13 +864,9 @@ mod tests {
                 .unwrap();
         assert_eq!(indices.len(), 16);
         assert_eq!(cache.index_load_count(), loads_before + 1);
-        let (boff, blen) = indices[0].find_file("big.bin").unwrap();
+        let bspan = indices[0].find_file("big.bin").unwrap();
         assert_eq!(
-            cache
-                .read_entry(&big_path, boff, blen)
-                .await
-                .unwrap()
-                .as_ref(),
+            cache.read_entry(&big_path, bspan).await.unwrap().as_ref(),
             big.as_slice()
         );
 
@@ -913,8 +1012,10 @@ mod tests {
         evil_tar.resize(evil_tar.len() + 1024, 0);
         let evil_pack = base.join("evil.pack");
         match stream_tgz_to_pack(&gzip_raw(&evil_tar), &evil_pack, "fp-evil").await {
-            Err(PackWriteError::InvalidArchive(e)) => assert_eq!(e.kind(), ErrorKind::InvalidInput),
-            other => panic!("expected InvalidInput, got {other:?}"),
+            Err(PackWriteError::RejectedArchive(e)) => {
+                assert_eq!(e.kind(), ErrorKind::InvalidInput)
+            }
+            other => panic!("expected RejectedArchive, got {other:?}"),
         }
         assert!(tokio_fs_ext::metadata(&evil_pack).await.is_err());
 
@@ -959,28 +1060,71 @@ mod tests {
         let idx = cache.get_or_load_index(&rich_pack).await.unwrap();
         assert!(idx.find_file("sym.js").is_none());
         assert!(idx.find_file("hard.js").is_none());
-        let (off, len) = idx.find_file(&long_rel).unwrap();
+        let span = idx.find_file(&long_rel).unwrap();
         assert_eq!(
-            cache
-                .read_entry(&rich_pack, off, len)
-                .await
-                .unwrap()
-                .as_ref(),
+            cache.read_entry(&rich_pack, span).await.unwrap().as_ref(),
             b"GNU_VAL"
         );
-        let (off, len) = idx.find_file(uni_rel).unwrap();
+        let span = idx.find_file(uni_rel).unwrap();
         assert_eq!(
-            cache
-                .read_entry(&rich_pack, off, len)
-                .await
-                .unwrap()
-                .as_ref(),
+            cache.read_entry(&rich_pack, span).await.unwrap().as_ref(),
             b"UNI_VAL"
         );
-        let (off, len) = idx.find_file("dup.js").unwrap();
+        let span = idx.find_file("dup.js").unwrap();
+        assert_eq!(
+            cache.read_entry(&rich_pack, span).await.unwrap().as_ref(),
+            b"SECOND"
+        );
+
+        // Corrupt gzip CRC32 trailer, truncated 8-byte trailer, and trailing garbage must all
+        // be rejected by draining MultiGzDecoder to EOF (even when tar contents decode cleanly).
+        let rich_tgz = gzip_raw(&tar);
+        let mut bad_crc_tgz = rich_tgz.clone();
+        let len_tgz = bad_crc_tgz.len();
+        bad_crc_tgz[len_tgz - 6] ^= 0xff;
+        let bad_crc_pack = base.join("bad_crc_gz.pack");
+        assert!(matches!(
+            stream_tgz_to_pack(&bad_crc_tgz, &bad_crc_pack, "fp-bad-crc").await,
+            Err(PackWriteError::InvalidArchive(_))
+        ));
+        assert!(tokio_fs_ext::metadata(&bad_crc_pack).await.is_err());
+
+        let trunc_trailer_tgz = &rich_tgz[..rich_tgz.len() - 8];
+        let trunc_pack = base.join("trunc_gz.pack");
+        assert!(matches!(
+            stream_tgz_to_pack(trunc_trailer_tgz, &trunc_pack, "fp-trunc").await,
+            Err(PackWriteError::InvalidArchive(_))
+        ));
+        assert!(tokio_fs_ext::metadata(&trunc_pack).await.is_err());
+
+        let mut trailing_garbage = rich_tgz.clone();
+        trailing_garbage.extend_from_slice(b"GARBAGE");
+        let garbage_pack = base.join("garbage_gz.pack");
+        assert!(matches!(
+            stream_tgz_to_pack(&trailing_garbage, &garbage_pack, "fp-garbage").await,
+            Err(PackWriteError::InvalidArchive(_))
+        ));
+        assert!(tokio_fs_ext::metadata(&garbage_pack).await.is_err());
+
+        // In-place overwrite must recover when an existing pack has a damaged index.
+        let mut bad_idx = tokio_fs_ext::read(&rich_pack).await.unwrap();
+        let t_start = bad_idx.len() - PACK_TRAILER_LEN as usize;
+        let b = parse_trailer(&bad_idx[t_start..], bad_idx.len() as u64).unwrap();
+        bad_idx[b.index_offset as usize] ^= 0xff;
+        let ip_recover_path = base.join("ip_recover.pack");
+        tokio_fs_ext::write(&ip_recover_path, &bad_idx)
+            .await
+            .unwrap();
+        write_pack_in_place(&rich_tgz, &ip_recover_path, "fp-rich", 64 * 1024)
+            .await
+            .unwrap();
+        assert!(has_valid_pack(&ip_recover_path, "fp-rich").await);
+        cache.evict_prefix(&ip_recover_path);
+        let recovered_idx = cache.get_or_load_index(&ip_recover_path).await.unwrap();
+        let rspan = recovered_idx.find_file("dup.js").unwrap();
         assert_eq!(
             cache
-                .read_entry(&rich_pack, off, len)
+                .read_entry(&ip_recover_path, rspan)
                 .await
                 .unwrap()
                 .as_ref(),

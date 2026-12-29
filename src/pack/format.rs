@@ -19,16 +19,11 @@ pub(crate) const PACK_TRAILER_LEN: u64 = 48;
     allow(dead_code)
 )]
 pub(crate) const PACK_TAIL_READ_BYTES: u64 = 32 * 1024;
-#[cfg_attr(
-    not(all(target_family = "wasm", target_os = "unknown")),
-    allow(dead_code)
-)]
-pub(crate) const PACK_VALIDITY_TAIL_BYTES: u64 = 512;
 
 const PACK_STEM_MAX_LEN: usize = 80;
 
 // Minimum encoded record sizes for OOM-safe decoder validation under panic=abort.
-const MIN_FILE_REC_BYTES: usize = 20;
+const MIN_FILE_REC_BYTES: usize = 24;
 const MIN_DIR_REC_BYTES: usize = 16;
 const MIN_CHILD_REC_BYTES: usize = 8;
 
@@ -43,12 +38,26 @@ pub(crate) struct TrailerBounds {
     pub file_size: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PackFileSpan {
+    pub offset: u64,
+    pub len: u32,
+    pub crc32: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PackMeta {
+    pub fingerprint: Box<str>,
+    pub payload_crc32: u32,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct CompactFileEntry {
     pub path_off: u32,
     pub path_len: u16,
     pub offset: u64,
     pub len: u32,
+    pub crc32: u32,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -90,13 +99,17 @@ impl CompactPackIndex {
         std::str::from_utf8(&self.str_arena[start..end]).unwrap_or("")
     }
 
-    pub(crate) fn find_file(&self, rel_path: &str) -> Option<(u64, u32)> {
+    pub(crate) fn find_file(&self, rel_path: &str) -> Option<PackFileSpan> {
         let idx = self
             .files
             .binary_search_by(|e| self.arena_str(e.path_off, e.path_len).cmp(rel_path))
             .ok()?;
         let entry = &self.files[idx];
-        Some((entry.offset, entry.len))
+        Some(PackFileSpan {
+            offset: entry.offset,
+            len: entry.len,
+            crc32: entry.crc32,
+        })
     }
 
     pub(crate) fn has_dir(&self, rel_path: &str) -> bool {
@@ -365,13 +378,14 @@ pub(crate) fn parse_trailer(trailer: &[u8], file_size: u64) -> io::Result<Traile
     })
 }
 
-pub(crate) fn encode_meta(fingerprint: &str) -> io::Result<Vec<u8>> {
-    let mut out = Vec::with_capacity(2 + fingerprint.len());
+pub(crate) fn encode_meta(fingerprint: &str, payload_crc32: u32) -> io::Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(2 + fingerprint.len() + 4);
     push_str_u16(&mut out, fingerprint)?;
+    out.extend_from_slice(&payload_crc32.to_le_bytes());
     Ok(out)
 }
 
-pub(crate) fn decode_meta(meta_bytes: &[u8], bounds: TrailerBounds) -> io::Result<Box<str>> {
+pub(crate) fn decode_meta(meta_bytes: &[u8], bounds: TrailerBounds) -> io::Result<PackMeta> {
     if crc32fast::hash(meta_bytes) != bounds.meta_crc32 {
         return Err(Error::new(
             ErrorKind::InvalidData,
@@ -380,17 +394,21 @@ pub(crate) fn decode_meta(meta_bytes: &[u8], bounds: TrailerBounds) -> io::Resul
     }
     let mut cur = 0usize;
     let fingerprint = read_str_u16(meta_bytes, &mut cur)?;
+    let payload_crc32 = read_u32(meta_bytes, &mut cur)?;
     if cur != meta_bytes.len() {
         return Err(Error::new(
             ErrorKind::InvalidData,
             "trailing bytes in pack meta",
         ));
     }
-    Ok(fingerprint)
+    Ok(PackMeta {
+        fingerprint,
+        payload_crc32,
+    })
 }
 
 pub(crate) fn encode_compact_index(
-    files_map: &BTreeMap<String, (u64, u32)>,
+    files_map: &BTreeMap<String, (u64, u32, u32)>,
     explicit_dirs: &BTreeSet<String>,
 ) -> io::Result<Vec<u8>> {
     let mut dirs_children: BTreeMap<String, BTreeMap<String, bool>> = BTreeMap::new();
@@ -423,7 +441,7 @@ pub(crate) fn encode_compact_index(
     }
 
     // Directory wins over same-named file to guarantee strict files/dirs disjointness.
-    let valid_files: Vec<(&String, &(u64, u32))> = files_map
+    let valid_files: Vec<(&String, &(u64, u32, u32))> = files_map
         .iter()
         .filter(|(path, _)| !dirs_children.contains_key(path.as_str()))
         .collect();
@@ -444,14 +462,14 @@ pub(crate) fn encode_compact_index(
     let mut file_slices: HashMap<&str, (u32, u16)> = HashMap::with_capacity(valid_files.len());
     let mut file_records = Vec::with_capacity(valid_files.len());
 
-    for &(path, &(offset, len)) in &valid_files {
+    for &(path, &(offset, len, crc32)) in &valid_files {
         let path_off = u32::try_from(str_arena.len())
             .map_err(|_| Error::new(ErrorKind::InvalidInput, "pack arena overflow"))?;
         let path_len = u16::try_from(path.len())
             .map_err(|_| Error::new(ErrorKind::InvalidInput, "path too long in pack"))?;
         str_arena.extend_from_slice(path.as_bytes());
         file_slices.insert(path.as_str(), (path_off, path_len));
-        file_records.push((path_off, path_len, offset, len));
+        file_records.push((path_off, path_len, offset, len, crc32));
     }
 
     let mut dir_slices: HashMap<&str, (u32, u16)> = HashMap::with_capacity(dirs_children.len());
@@ -519,12 +537,13 @@ pub(crate) fn encode_compact_index(
     out.extend_from_slice(&arena_len.to_le_bytes());
     out.extend_from_slice(&str_arena);
 
-    for (path_off, path_len, offset, len) in file_records {
+    for (path_off, path_len, offset, len, crc32) in file_records {
         out.extend_from_slice(&path_off.to_le_bytes());
         out.extend_from_slice(&path_len.to_le_bytes());
         out.extend_from_slice(&0u16.to_le_bytes());
         out.extend_from_slice(&offset.to_le_bytes());
         out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&crc32.to_le_bytes());
     }
     for (path_off, path_len, child_start, child_len) in dir_records {
         out.extend_from_slice(&path_off.to_le_bytes());
@@ -615,6 +634,7 @@ pub(crate) fn decode_compact_index(
         let _reserved = read_u16(index_bytes, &mut cur)?;
         let offset = read_u64(index_bytes, &mut cur)?;
         let len = read_u32(index_bytes, &mut cur)?;
+        let crc32 = read_u32(index_bytes, &mut cur)?;
 
         let path_str = validate_arena_utf8(&str_arena, path_off, path_len)?;
         if let Some((po, pl)) = prev_file {
@@ -642,6 +662,7 @@ pub(crate) fn decode_compact_index(
             path_len,
             offset,
             len,
+            crc32,
         });
     }
 
@@ -770,14 +791,14 @@ mod tests {
     #[test]
     fn test_trailer_meta_and_compact_index_roundtrip_and_guards() {
         let mut files = BTreeMap::new();
-        files.insert("a".to_string(), (0, 1));
-        files.insert("a/b.js".to_string(), (1, 2));
-        files.insert("package.json".to_string(), (3, 10));
+        files.insert("a".to_string(), (0, 1, 0x1111_1111));
+        files.insert("a/b.js".to_string(), (1, 2, 0x2222_2222));
+        files.insert("package.json".to_string(), (3, 10, 0x3333_3333));
         let mut dirs = BTreeSet::new();
         dirs.insert("empty_sub".to_string());
 
         let idx_bytes = encode_compact_index(&files, &dirs).unwrap();
-        let meta_bytes = encode_meta("sha512-abc").unwrap();
+        let meta_bytes = encode_meta("sha512-abc", 0xdead_beef).unwrap();
         let payload_len = 13u64;
         let bounds = TrailerBounds {
             index_offset: payload_len,
@@ -795,17 +816,30 @@ mod tests {
         let trailer = encode_trailer(bounds);
         let parsed = parse_trailer(&trailer, bounds.file_size).unwrap();
         assert_eq!(parsed, bounds);
-        assert_eq!(
-            decode_meta(&meta_bytes, bounds).unwrap().as_ref(),
-            "sha512-abc"
-        );
+        let meta = decode_meta(&meta_bytes, bounds).unwrap();
+        assert_eq!(meta.fingerprint.as_ref(), "sha512-abc");
+        assert_eq!(meta.payload_crc32, 0xdead_beef);
 
         let idx = decode_compact_index(&idx_bytes, bounds).unwrap();
         // Directory wins over same-named file `a`.
         assert!(idx.has_dir("a"));
         assert!(idx.find_file("a").is_none());
-        assert_eq!(idx.find_file("a/b.js"), Some((1, 2)));
-        assert_eq!(idx.find_file("package.json"), Some((3, 10)));
+        assert_eq!(
+            idx.find_file("a/b.js"),
+            Some(PackFileSpan {
+                offset: 1,
+                len: 2,
+                crc32: 0x2222_2222
+            })
+        );
+        assert_eq!(
+            idx.find_file("package.json"),
+            Some(PackFileSpan {
+                offset: 3,
+                len: 10,
+                crc32: 0x3333_3333
+            })
+        );
         assert!(idx.has_dir("empty_sub"));
         assert_eq!(idx.file_count(), 2);
 
@@ -842,6 +876,7 @@ mod tests {
             unsorted.extend_from_slice(&len.to_le_bytes());
             unsorted.extend_from_slice(&0u16.to_le_bytes());
             unsorted.extend_from_slice(&0u64.to_le_bytes());
+            unsorted.extend_from_slice(&0u32.to_le_bytes());
             unsorted.extend_from_slice(&0u32.to_le_bytes());
         }
         let u_bounds = TrailerBounds {

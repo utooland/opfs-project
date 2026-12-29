@@ -17,8 +17,8 @@ use parking_lot::Mutex;
 
 use crate::lru::ByteLru;
 use crate::pack::format::{
-    CompactPackIndex, PACK_TAIL_READ_BYTES, PACK_TRAILER_LEN, decode_compact_index, decode_meta,
-    parse_trailer,
+    CompactPackIndex, PACK_TAIL_READ_BYTES, PACK_TRAILER_LEN, PackFileSpan, decode_compact_index,
+    decode_meta, parse_trailer,
 };
 use crate::pack::opfs_io::{
     bump_opfs_handle_epoch, open_pack_file_snapshot, read_blob_range_resilient,
@@ -49,6 +49,8 @@ struct PackCacheInner {
 pub(crate) struct PackCache {
     inner: Arc<PackCacheInner>,
 }
+
+const PAYLOAD_VERIFY_CHUNK_BYTES: u64 = 256 * 1024;
 
 impl PackCache {
     pub(crate) fn new(index_max_bytes: usize, small_pack_max_bytes: usize) -> Self {
@@ -141,27 +143,57 @@ impl PackCache {
         }
     }
 
+    async fn handle_payload_corruption(&self, pack_path: &Path) -> io::Error {
+        self.evict_prefix(pack_path);
+        let _ = tokio_fs_ext::remove_file(pack_path).await;
+        Error::new(
+            ErrorKind::InvalidData,
+            format!("pack entry CRC32 mismatch: {}", pack_path.display()),
+        )
+    }
+
     pub(crate) async fn read_entry(
         &self,
         pack_path: &Path,
-        offset: u64,
-        len: u32,
+        span: PackFileSpan,
     ) -> io::Result<Bytes> {
-        if len == 0 {
+        if span.len == 0 {
+            if span.crc32 != 0 {
+                return Err(self.handle_payload_corruption(pack_path).await);
+            }
             return Ok(Bytes::new());
         }
+        let end = span
+            .offset
+            .checked_add(span.len as u64)
+            .ok_or_else(|| Error::new(ErrorKind::InvalidData, "pack entry offset overflow"))?;
+
         if let Some(small) = self.inner.small_packs.lock().get_cloned(pack_path) {
-            let start = offset as usize;
-            let end = start + len as usize;
-            if end <= small.len() {
-                return Ok(small.slice(start..end));
+            let start = span.offset as usize;
+            let slice_end = start + span.len as usize;
+            if slice_end <= small.len() {
+                let slice = small.slice(start..slice_end);
+                if crc32fast::hash(&slice) == span.crc32 {
+                    return Ok(slice);
+                }
+                // Re-read from OPFS below to avoid deleting a pack replaced concurrently.
+                remove_thread_local_file_cache(pack_path);
             }
         }
-        let end = offset
-            .checked_add(len as u64)
-            .ok_or_else(|| Error::new(ErrorKind::InvalidData, "pack entry offset overflow"))?;
-        let bytes = read_blob_range_resilient(pack_path, offset, end, false).await?;
-        Ok(Bytes::from(bytes))
+
+        let bytes = read_blob_range_resilient(pack_path, span.offset, end, false).await?;
+        if crc32fast::hash(&bytes) == span.crc32 {
+            return Ok(Bytes::from(bytes));
+        }
+
+        // Second check after dropping thread-local File handle to rule out stale snapshots.
+        remove_thread_local_file_cache(pack_path);
+        let fresh_bytes = read_blob_range_resilient(pack_path, span.offset, end, false).await?;
+        if crc32fast::hash(&fresh_bytes) == span.crc32 {
+            return Ok(Bytes::from(fresh_bytes));
+        }
+
+        Err(self.handle_payload_corruption(pack_path).await)
     }
 
     /// Prefix-evict matching `.pack` entries and bump global handle epoch.
@@ -258,10 +290,10 @@ async fn load_index_and_optional_payload(
     Ok((index, small_payload))
 }
 
-/// Validity check reading Trailer + Meta (`CRC32` + fingerprint) + Index `CRC32`.
-/// Reads up to `PACK_TAIL_READ_BYTES` (32 KiB) in a single Blob slice for typical packs
-/// and streams only the prefix of oversized indices without allocating/decoding them.
-/// Runs in `probe_mode = true` so cold-install `NotFoundError` never evicts dir caches.
+/// Full validity check reading Trailer + Meta (`CRC32` + fingerprint) + Index `CRC32`
+/// + Payload `CRC32`. Packs `<= PACK_TAIL_READ_BYTES` (32 KiB) validate everything in
+/// a single Blob slice with zero extra I/O; larger packs stream `[0 .. index_offset)`
+/// in 256 KiB chunks so any single-bit payload corruption heals in a single `install()`.
 pub(crate) async fn has_valid_pack(pack_path: &Path, expected_fp: &str) -> bool {
     let Ok(file) = open_pack_file_snapshot(pack_path, true).await else {
         return false;
@@ -302,11 +334,11 @@ pub(crate) async fn has_valid_pack(pack_path: &Path, expected_fp: &str) -> bool 
         }
     };
 
-    let Ok(fp) = meta_result else {
+    let Ok(meta) = meta_result else {
         remove_thread_local_file_cache(pack_path);
         return false;
     };
-    if fp.as_ref() != expected_fp {
+    if meta.fingerprint.as_ref() != expected_fp {
         return false;
     }
 
@@ -332,6 +364,33 @@ pub(crate) async fn has_valid_pack(pack_path: &Path, expected_fp: &str) -> bool 
     };
 
     if index_crc != bounds.index_crc32 {
+        remove_thread_local_file_cache(pack_path);
+        return false;
+    }
+
+    let payload_crc = if tail_start == 0 {
+        crc32fast::hash(&tail[..bounds.index_offset as usize])
+    } else {
+        let mut hasher = crc32fast::Hasher::new();
+        let stream_end = tail_start.min(bounds.index_offset);
+        let mut pos = 0u64;
+        while pos < stream_end {
+            let chunk_end = (pos + PAYLOAD_VERIFY_CHUNK_BYTES).min(stream_end);
+            let Ok(chunk) = read_blob_range_resilient(pack_path, pos, chunk_end, true).await else {
+                remove_thread_local_file_cache(pack_path);
+                return false;
+            };
+            hasher.update(&chunk);
+            pos = chunk_end;
+        }
+        if bounds.index_offset > tail_start {
+            let overlap_end = (bounds.index_offset - tail_start) as usize;
+            hasher.update(&tail[..overlap_end]);
+        }
+        hasher.finalize()
+    };
+
+    if payload_crc != meta.payload_crc32 {
         remove_thread_local_file_cache(pack_path);
         return false;
     }
