@@ -1210,4 +1210,263 @@ mod tests {
         fuse.clear();
         let _ = tokio_fs_ext::remove_dir_all(base).await;
     }
+
+    #[wasm_bindgen_test]
+    async fn test_legacy_dir_fallback_subdir_missing_and_extra_local() {
+        use crate::config::Config;
+        use crate::project::OpfsProject;
+
+        let base = Path::new("/test_legacy_dir_fallback_deep");
+        let _ = tokio_fs_ext::remove_dir_all(base).await;
+        let store_root = base.join("stores");
+        let legacy_dir = store_root.join("pkg-legacy/-/pkg-legacy-1.0.0");
+        let proj_cwd = base.join("proj-a");
+        let pkg_dir = proj_cwd.join("node_modules/pkg-legacy");
+
+        tokio_fs_ext::create_dir_all(legacy_dir.join("lib"))
+            .await
+            .unwrap();
+        tokio_fs_ext::write(legacy_dir.join("index.js"), b"OLD_EXTRACTED")
+            .await
+            .unwrap();
+        tokio_fs_ext::write(legacy_dir.join("lib/sub.js"), b"LEGACY_SUB")
+            .await
+            .unwrap();
+
+        tokio_fs_ext::create_dir_all(&pkg_dir).await.unwrap();
+        tokio_fs_ext::write(
+            pkg_dir.join("fuse.link"),
+            format!("{}\n", legacy_dir.display()),
+        )
+        .await
+        .unwrap();
+
+        let proj = OpfsProject::new(Config {
+            store_root: store_root.clone(),
+            ..Config::default()
+        });
+        let prev_cwd = proj.cwd();
+        proj.set_cwd(&proj_cwd);
+
+        assert_eq!(
+            proj.read("node_modules/pkg-legacy/lib/sub.js")
+                .await
+                .unwrap()
+                .as_ref(),
+            b"LEGACY_SUB"
+        );
+        let expected_lib_dir = proj_cwd.join("node_modules/pkg-legacy/lib");
+        let lib_entries = proj.read_dir("node_modules/pkg-legacy/lib").await.unwrap();
+        assert!(lib_entries.iter().any(|e| e.file_name() == "sub.js"));
+        assert!(
+            lib_entries
+                .iter()
+                .all(|e| e.path().starts_with(&expected_lib_dir)
+                    && !e.path().starts_with(&store_root)),
+            "legacy subdir readdir must remap paths to project virtual dir"
+        );
+        assert!(
+            proj.metadata("node_modules/pkg-legacy/lib")
+                .await
+                .unwrap()
+                .is_dir()
+        );
+        assert!(
+            proj.metadata("node_modules/pkg-legacy/lib/sub.js")
+                .await
+                .unwrap()
+                .is_file()
+        );
+        let missing_err = proj
+            .read("node_modules/pkg-legacy/missing.js")
+            .await
+            .unwrap_err();
+        assert_eq!(missing_err.kind(), std::io::ErrorKind::NotFound);
+
+        // Extra local file inside the managed package root falls back to OPFS, while
+        // existing files inside the legacy directory continue to read from the link.
+        proj.write("node_modules/pkg-legacy/local-extra.js", b"LOCAL_EXTRA")
+            .await
+            .unwrap();
+        assert_eq!(
+            proj.read("node_modules/pkg-legacy/local-extra.js")
+                .await
+                .unwrap()
+                .as_ref(),
+            b"LOCAL_EXTRA"
+        );
+        assert_eq!(
+            proj.read("node_modules/pkg-legacy/index.js")
+                .await
+                .unwrap()
+                .as_ref(),
+            b"OLD_EXTRACTED"
+        );
+
+        proj.set_cwd(&prev_cwd);
+        let _ = tokio_fs_ext::remove_dir_all(base).await;
+    }
+
+    #[wasm_bindgen_test]
+    async fn test_warm_omit_mixed_tree_and_user_files() {
+        use crate::archive::{PackFile, gzip};
+        use crate::config::Config;
+
+        let base = Path::new("/test_warm_omit_mixed_tree");
+        let _ = tokio_fs_ext::remove_dir_all(base).await;
+        let store_root = base.join("stores");
+        let cwd = base.join("proj");
+        let store = Store::new(&Config {
+            store_root: store_root.clone(),
+            download_retries: 1,
+            retry_base_delay_ms: 1,
+            ..Config::default()
+        });
+        let fuse = FuseFs::new(100);
+
+        let seed_legacy = async |name: &str, url: &str, content: &[u8]| {
+            let tgz = gzip(&[PackFile::new("package/index.js", content.to_vec())]).unwrap();
+            let path = store.tgz_path(name, url);
+            tokio_fs_ext::create_dir_all(path.parent().unwrap())
+                .await
+                .unwrap();
+            tokio_fs_ext::write(&path, &tgz).await.unwrap();
+        };
+
+        let prod_parent_url = "https://example.invalid/prod-parent/-/prod-parent-1.0.0.tgz";
+        let dev_child_url = "https://example.invalid/dev-child/-/dev-child-1.0.0.tgz";
+        let dev_parent_url = "https://example.invalid/dev-parent/-/dev-parent-1.0.0.tgz";
+        let prod_child_url = "https://example.invalid/prod-child/-/prod-child-1.0.0.tgz";
+        let dev_extra_url = "https://example.invalid/dev-with-extra/-/dev-with-extra-1.0.0.tgz";
+
+        seed_legacy("prod-parent", prod_parent_url, b"PROD_PARENT").await;
+        seed_legacy("dev-child", dev_child_url, b"DEV_CHILD").await;
+        seed_legacy("dev-parent", dev_parent_url, b"DEV_PARENT").await;
+        seed_legacy("prod-child", prod_child_url, b"PROD_CHILD").await;
+        seed_legacy("dev-with-extra", dev_extra_url, b"DEV_EXTRA").await;
+
+        let lock = PackageLock::from_json(&format!(
+            r#"{{
+                "name": "proj",
+                "version": "1.0.0",
+                "lockfileVersion": 3,
+                "requires": true,
+                "packages": {{
+                    "": {{ "name": "proj", "version": "1.0.0" }},
+                    "node_modules/prod-parent": {{
+                        "version": "1.0.0",
+                        "resolved": "{prod_parent_url}"
+                    }},
+                    "node_modules/prod-parent/node_modules/dev-child": {{
+                        "version": "1.0.0",
+                        "dev": true,
+                        "resolved": "{dev_child_url}"
+                    }},
+                    "node_modules/dev-parent": {{
+                        "version": "1.0.0",
+                        "dev": true,
+                        "resolved": "{dev_parent_url}"
+                    }},
+                    "node_modules/dev-parent/node_modules/prod-child": {{
+                        "version": "1.0.0",
+                        "resolved": "{prod_child_url}"
+                    }},
+                    "node_modules/dev-with-extra": {{
+                        "version": "1.0.0",
+                        "dev": true,
+                        "resolved": "{dev_extra_url}"
+                    }}
+                }}
+            }}"#
+        ))
+        .unwrap();
+
+        let ctx = InstallContext {
+            cwd: cwd.clone(),
+            max_concurrent_downloads: 2,
+            max_concurrent_extracts: 2,
+            max_in_flight_bytes: DEFAULT_MAX_IN_FLIGHT_BYTES,
+        };
+        install(&store, &fuse, &lock, &InstallOptions::default(), &ctx)
+            .await
+            .unwrap();
+
+        for rel in [
+            "node_modules/prod-parent/index.js",
+            "node_modules/prod-parent/node_modules/dev-child/index.js",
+            "node_modules/dev-parent/index.js",
+            "node_modules/dev-parent/node_modules/prod-child/index.js",
+            "node_modules/dev-with-extra/index.js",
+        ] {
+            assert!(
+                fuse.try_read(&cwd.join(rel)).await.unwrap().is_some(),
+                "expected readable after full install: {rel}"
+            );
+        }
+
+        let user_note = cwd.join("node_modules/dev-with-extra/user-note.txt");
+        tokio_fs_ext::write(&user_note, b"KEEP_ME").await.unwrap();
+
+        install(
+            &store,
+            &fuse,
+            &lock,
+            &InstallOptions {
+                omit: vec![OmitType::Dev],
+                ..InstallOptions::default()
+            },
+            &ctx,
+        )
+        .await
+        .unwrap();
+
+        // 1. prod parent survives; nested dev child and its empty node_modules are removed.
+        assert_eq!(
+            fuse.try_read(&cwd.join("node_modules/prod-parent/index.js"))
+                .await
+                .unwrap()
+                .unwrap()
+                .as_ref(),
+            b"PROD_PARENT"
+        );
+        assert!(
+            fuse.try_read(&cwd.join("node_modules/prod-parent/node_modules/dev-child/index.js"))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            tokio_fs_ext::metadata(cwd.join("node_modules/prod-parent/node_modules"))
+                .await
+                .is_err()
+        );
+
+        // 2. dev parent fuse.link removed while nested prod child stays readable.
+        assert!(
+            fuse.try_read(&cwd.join("node_modules/dev-parent/index.js"))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            fuse.try_read(&cwd.join("node_modules/dev-parent/node_modules/prod-child/index.js"))
+                .await
+                .unwrap()
+                .unwrap()
+                .as_ref(),
+            b"PROD_CHILD"
+        );
+
+        // 3. dev package with user file removes only fuse.link and preserves the user file.
+        assert!(
+            fuse.try_read(&cwd.join("node_modules/dev-with-extra/index.js"))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(tokio_fs_ext::read(&user_note).await.unwrap(), b"KEEP_ME");
+
+        fuse.clear();
+        let _ = tokio_fs_ext::remove_dir_all(base).await;
+    }
 }

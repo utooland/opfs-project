@@ -1133,4 +1133,181 @@ mod tests {
 
         let _ = tokio_fs_ext::remove_dir_all(base).await;
     }
+
+    #[wasm_bindgen_test]
+    async fn test_read_entry_payload_corruption_self_evicts_small_and_large_packs() {
+        use crate::pack::cache::PackCache;
+
+        let base = Path::new("/test_pack_read_entry_crc_evict");
+        let _ = tokio_fs_ext::remove_dir_all(base).await;
+
+        // 1. Small pack (<= 32 KiB, hits `small_packs` in-memory cache path).
+        let small_pack = base.join("small.pack");
+        let small_payload = b"SMALL_PACK_OK_CONTENT_1234567890";
+        let mut small_tar = Vec::new();
+        push_ustar_header(
+            &mut small_tar,
+            "package/index.js",
+            small_payload.len(),
+            b'0',
+            "",
+        );
+        push_tar_payload(&mut small_tar, small_payload);
+        small_tar.resize(small_tar.len() + 1024, 0);
+        stream_tgz_to_pack(&gzip_raw(&small_tar), &small_pack, "fp-small")
+            .await
+            .unwrap();
+        assert!(has_valid_pack(&small_pack, "fp-small").await);
+
+        let small_cache = PackCache::new(1024 * 1024, 1024 * 1024);
+        let small_idx = small_cache.get_or_load_index(&small_pack).await.unwrap();
+        let small_span = small_idx.find_file("index.js").unwrap();
+        assert_eq!(
+            small_cache
+                .read_entry(&small_pack, small_span)
+                .await
+                .unwrap()
+                .as_ref(),
+            small_payload
+        );
+
+        // Corrupt a payload byte on disk while keeping trailer/meta/index intact.
+        let mut small_bytes = tokio_fs_ext::read(&small_pack).await.unwrap();
+        assert!(small_bytes.len() as u64 <= PACK_TAIL_READ_BYTES);
+        small_bytes[small_span.offset as usize] ^= 0xff;
+        tokio_fs_ext::write(&small_pack, &small_bytes)
+            .await
+            .unwrap();
+        assert!(!has_valid_pack(&small_pack, "fp-small").await);
+
+        // Reload on a fresh PackCache so `small_packs` is populated with the corrupt payload,
+        // then call `read_entry` directly (without `install`).
+        let small_cache_fresh = PackCache::new(1024 * 1024, 1024 * 1024);
+        let fresh_idx = small_cache_fresh
+            .get_or_load_index(&small_pack)
+            .await
+            .unwrap();
+        let fresh_span = fresh_idx.find_file("index.js").unwrap();
+        let err = small_cache_fresh
+            .read_entry(&small_pack, fresh_span)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidData);
+        assert!(!small_cache_fresh.has_cached_index(&small_pack));
+        assert!(tokio_fs_ext::metadata(&small_pack).await.is_err());
+
+        // 2. Large pack (> 32 KiB, forces chunked `payload_crc32` & OPFS range read path).
+        let large_pack = base.join("large.pack");
+        let large_payload: Vec<u8> = (0..(48 * 1024)).map(|i| (i % 251) as u8).collect();
+        let mut large_tar = Vec::new();
+        push_ustar_header(
+            &mut large_tar,
+            "package/bundle.bin",
+            large_payload.len(),
+            b'0',
+            "",
+        );
+        push_tar_payload(&mut large_tar, &large_payload);
+        large_tar.resize(large_tar.len() + 1024, 0);
+        stream_tgz_to_pack(&gzip_raw(&large_tar), &large_pack, "fp-large")
+            .await
+            .unwrap();
+        assert!(has_valid_pack(&large_pack, "fp-large").await);
+
+        let large_cache = PackCache::new(1024 * 1024, 1024 * 1024);
+        let large_idx = large_cache.get_or_load_index(&large_pack).await.unwrap();
+        let large_span = large_idx.find_file("bundle.bin").unwrap();
+        assert_eq!(
+            large_cache
+                .read_entry(&large_pack, large_span)
+                .await
+                .unwrap()
+                .as_ref(),
+            large_payload.as_slice()
+        );
+
+        let mut large_bytes = tokio_fs_ext::read(&large_pack).await.unwrap();
+        assert!(large_bytes.len() as u64 > PACK_TAIL_READ_BYTES);
+        let flip_pos = 16usize;
+        assert!((flip_pos as u64) < (large_bytes.len() as u64 - PACK_TAIL_READ_BYTES));
+        large_bytes[flip_pos] ^= 0xff;
+        tokio_fs_ext::write(&large_pack, &large_bytes)
+            .await
+            .unwrap();
+        assert!(!has_valid_pack(&large_pack, "fp-large").await);
+
+        let err = large_cache
+            .read_entry(&large_pack, large_span)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidData);
+        assert!(!large_cache.has_cached_index(&large_pack));
+        assert!(tokio_fs_ext::metadata(&large_pack).await.is_err());
+
+        let _ = tokio_fs_ext::remove_dir_all(base).await;
+    }
+
+    #[wasm_bindgen_test]
+    async fn test_multi_member_gzip_valid_and_corrupt_second_member() {
+        use crate::pack::cache::PackCache;
+
+        let base = Path::new("/test_pack_multi_member_gz");
+        let _ = tokio_fs_ext::remove_dir_all(base).await;
+
+        let mut tar = Vec::new();
+        push_ustar_header(&mut tar, "package/a.js", 6, b'0', "");
+        push_tar_payload(&mut tar, b"PART_A");
+        push_ustar_header(&mut tar, "package/b.js", 6, b'0', "");
+        push_tar_payload(&mut tar, b"PART_B");
+        tar.resize(tar.len() + 1024, 0);
+
+        let split = tar.len() / 2;
+        let member1 = gzip_raw(&tar[..split]);
+        let member2 = gzip_raw(&tar[split..]);
+
+        // 1. Valid concatenated two-member gzip succeeds and extracts both files.
+        let mut valid_multi = Vec::with_capacity(member1.len() + member2.len());
+        valid_multi.extend_from_slice(&member1);
+        valid_multi.extend_from_slice(&member2);
+        let ok_pack = base.join("multi_ok.pack");
+        stream_tgz_to_pack(&valid_multi, &ok_pack, "fp-multi-ok")
+            .await
+            .unwrap();
+        assert!(has_valid_pack(&ok_pack, "fp-multi-ok").await);
+
+        let cache = PackCache::new(1024 * 1024, 1024 * 1024);
+        let idx = cache.get_or_load_index(&ok_pack).await.unwrap();
+        assert_eq!(
+            cache
+                .read_entry(&ok_pack, idx.find_file("a.js").unwrap())
+                .await
+                .unwrap()
+                .as_ref(),
+            b"PART_A"
+        );
+        assert_eq!(
+            cache
+                .read_entry(&ok_pack, idx.find_file("b.js").unwrap())
+                .await
+                .unwrap()
+                .as_ref(),
+            b"PART_B"
+        );
+
+        // 2. Corrupt CRC32 in the second gzip member must be rejected without committing `.pack`.
+        let mut bad_member2 = member2.clone();
+        let m2_len = bad_member2.len();
+        bad_member2[m2_len - 6] ^= 0xff;
+        let mut bad_multi = Vec::with_capacity(member1.len() + bad_member2.len());
+        bad_multi.extend_from_slice(&member1);
+        bad_multi.extend_from_slice(&bad_member2);
+        let bad_pack = base.join("multi_bad.pack");
+        assert!(matches!(
+            stream_tgz_to_pack(&bad_multi, &bad_pack, "fp-multi-bad").await,
+            Err(PackWriteError::InvalidArchive(_))
+        ));
+        assert!(tokio_fs_ext::metadata(&bad_pack).await.is_err());
+
+        let _ = tokio_fs_ext::remove_dir_all(base).await;
+    }
 }

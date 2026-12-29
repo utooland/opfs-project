@@ -168,7 +168,8 @@ impl PackCache {
             .checked_add(span.len as u64)
             .ok_or_else(|| Error::new(ErrorKind::InvalidData, "pack entry offset overflow"))?;
 
-        if let Some(small) = self.inner.small_packs.lock().get_cloned(pack_path) {
+        let cached_small = self.inner.small_packs.lock().get_cloned(pack_path);
+        if let Some(small) = cached_small {
             let start = span.offset as usize;
             let slice_end = start + span.len as usize;
             if slice_end <= small.len() {
@@ -177,6 +178,7 @@ impl PackCache {
                     return Ok(slice);
                 }
                 // Re-read from OPFS below to avoid deleting a pack replaced concurrently.
+                self.inner.small_packs.lock().retain(|k| k != pack_path);
                 remove_thread_local_file_cache(pack_path);
             }
         }
