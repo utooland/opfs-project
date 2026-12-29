@@ -129,8 +129,90 @@ pub(crate) fn is_valid_node_modules_package_dir(path: &Path) -> bool {
     allow(dead_code)
 )]
 pub(crate) fn is_valid_lockfile_target(target: &str) -> bool {
+    if target.contains('\\') || target.split('/').any(|seg| seg == "." || seg == "..") {
+        return false;
+    }
     let path = Path::new(target);
     !has_disallowed_tar_prefix(path) && is_valid_node_modules_package_dir(path)
+}
+
+/// Normalize a raw workspace link `resolved` value into a safe non-empty
+/// relative path inside the project root. Rejects schemes, backslashes,
+/// delimiter/control injection characters, absolute paths, `.`, and escapes.
+pub(crate) fn normalize_safe_workspace_rel_path(raw_resolved: &str) -> Result<PathBuf, String> {
+    let trimmed = raw_resolved.trim();
+    if trimmed.is_empty() {
+        return Err("empty resolved path".to_string());
+    }
+    if trimmed.contains("://") {
+        return Err("URL schemes are not allowed in workspace links".to_string());
+    }
+    if trimmed.contains('\\')
+        || trimmed.contains('|')
+        || trimmed.contains('\n')
+        || trimmed.contains('\r')
+        || trimmed.contains('\0')
+    {
+        return Err("forbidden character in workspace link path".to_string());
+    }
+
+    let without_scheme = trimmed
+        .strip_prefix("file:")
+        .map(str::trim)
+        .unwrap_or(trimmed);
+    if without_scheme.is_empty() {
+        return Err("empty workspace link path".to_string());
+    }
+    let rel_raw = Path::new(without_scheme);
+    if without_scheme.starts_with('/') || rel_raw.has_root() {
+        return Err("workspace link path must be relative".to_string());
+    }
+
+    let normalized = lexical_normalize(rel_raw);
+    if normalized == Path::new(".")
+        || normalized.as_os_str().is_empty()
+        || normalized.has_root()
+        || normalized
+            .components()
+            .any(|c| matches!(c, Component::ParentDir | Component::Prefix(_)))
+    {
+        return Err("workspace link path escapes project root".to_string());
+    }
+
+    Ok(normalized)
+}
+
+/// Normalize a workspace lockfile `resolved` string into its canonical
+/// forward-slash lockfile entry key (e.g. `"./packages/demo/"` -> `"packages/demo"`).
+pub(crate) fn normalize_workspace_entry_key(raw_resolved: &str) -> Option<String> {
+    let rel = normalize_safe_workspace_rel_path(raw_resolved).ok()?;
+    normalize_rel_path(&rel)
+}
+
+/// Validate and resolve a workspace link target directory relative to `cwd`,
+/// ensuring it stays strictly inside `cwd` and does not form a self/ancestor/descendant
+/// cycle with the link destination `dst`.
+pub(crate) fn resolve_workspace_link_target(
+    raw_resolved: &str,
+    cwd: &Path,
+    dst: &Path,
+) -> Result<PathBuf, String> {
+    let rel = normalize_safe_workspace_rel_path(raw_resolved)?;
+    let norm_cwd = lexical_normalize(cwd);
+    let norm_dst = lexical_normalize(dst);
+    let workspace_abs = lexical_normalize(&norm_cwd.join(rel));
+
+    if workspace_abs == norm_cwd || !workspace_abs.starts_with(&norm_cwd) {
+        return Err("workspace link target escapes project cwd".to_string());
+    }
+    if workspace_abs == norm_dst
+        || workspace_abs.starts_with(&norm_dst)
+        || norm_dst.starts_with(&workspace_abs)
+    {
+        return Err("workspace link target overlaps link destination".to_string());
+    }
+
+    Ok(workspace_abs)
 }
 
 #[cfg(test)]
@@ -211,6 +293,9 @@ mod tests {
             "../node_modules/foo",
             "/node_modules/foo",
             "node_modules/a/../../src",
+            "./node_modules/foo",
+            "node_modules\\foo",
+            "packages/app/./node_modules/foo",
         ] {
             assert!(!is_valid_lockfile_target(bad), "expected rejected: {bad}");
         }
@@ -223,5 +308,79 @@ mod tests {
         assert!(!is_valid_node_modules_package_dir(Path::new(
             "/workspace/node_modules/foo/src"
         )));
+    }
+
+    #[test]
+    fn test_workspace_link_normalization_and_validation() {
+        let cwd = Path::new("/proj");
+        let dst = Path::new("/proj/node_modules/demo");
+        assert_eq!(
+            resolve_workspace_link_target("packages/demo", cwd, dst).unwrap(),
+            PathBuf::from("/proj/packages/demo")
+        );
+        assert_eq!(
+            resolve_workspace_link_target("file:./packages/demo/", cwd, dst).unwrap(),
+            PathBuf::from("/proj/packages/demo")
+        );
+        assert_eq!(
+            resolve_workspace_link_target("packages/a/../demo", cwd, dst).unwrap(),
+            PathBuf::from("/proj/packages/demo")
+        );
+        assert_eq!(
+            resolve_workspace_link_target(
+                "packages/demo",
+                Path::new("/"),
+                Path::new("/node_modules/demo")
+            )
+            .unwrap(),
+            PathBuf::from("/packages/demo")
+        );
+        assert_eq!(
+            normalize_workspace_entry_key("file:./packages/demo/"),
+            Some("packages/demo".to_string())
+        );
+
+        for bad in [
+            "",
+            "   ",
+            ".",
+            "./",
+            "file:",
+            "file:.",
+            "file:/abs/demo",
+            "/abs/demo",
+            "../outside",
+            "packages/../../outside",
+            "https://registry.example/demo.tgz",
+            "packages\\demo",
+            "packages/demo|pack",
+            "packages/demo\nevil",
+            "packages/demo\revil",
+            "packages/demo\0evil",
+            "node_modules",
+            "node_modules/demo",
+            "node_modules/demo/sub",
+            "./node_modules/a",
+        ] {
+            let test_dst = if bad == "./node_modules/a" {
+                Path::new("/proj/node_modules/a")
+            } else {
+                dst
+            };
+            assert!(
+                resolve_workspace_link_target(bad, cwd, test_dst).is_err(),
+                "expected rejected workspace link: {bad:?}"
+            );
+        }
+
+        // Valid relative path pointing at an ancestor of nested link destination must fail.
+        assert!(
+            resolve_workspace_link_target(
+                "packages/app",
+                cwd,
+                Path::new("/proj/packages/app/node_modules/self")
+            )
+            .is_err()
+        );
     }
 }

@@ -25,11 +25,12 @@ use crate::lru::CountLru;
 use crate::pack::{
     self, DEFAULT_PACK_INDEX_CACHE_MAX_BYTES, DEFAULT_SMALL_PACK_CACHE_MAX_BYTES, PackCache,
 };
-use crate::path_util::{absolutize, is_valid_node_modules_package_dir, normalize_rel_path};
+use crate::path_util::{absolutize, normalize_rel_path};
 
 const ROOT_EXTRA_UNKNOWN: u8 = 0;
 const ROOT_EXTRA_FALSE: u8 = 1;
 const ROOT_EXTRA_TRUE: u8 = 2;
+const MAX_FUSE_LINK_DEPTH: usize = 8;
 
 /// Kind of external filesystem mutation passed to [`OpfsProject::invalidate_path`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,17 +52,36 @@ pub struct FuseLink {
     pub target_dir: PathBuf,
 }
 
+fn parse_fuse_link_with_kind(content: &str) -> Option<(FuseLink, bool)> {
+    let line = content.lines().next()?.trim();
+    if line.is_empty() {
+        return None;
+    }
+    let (path, tag) = match line.split_once('|') {
+        Some((p, t)) => (p, Some(t.trim())),
+        None => (line, None),
+    };
+    let target_dir = PathBuf::from(path);
+    let is_pack = match tag {
+        Some("dir") => false,
+        Some("pack") => true,
+        _ => target_dir.extension().and_then(|s| s.to_str()) == Some("pack"),
+    };
+    Some((FuseLink { target_dir }, is_pack))
+}
+
+fn format_fuse_link_content(target_dir: &Path, is_pack: bool) -> String {
+    if is_pack {
+        format!("{}\n", target_dir.display())
+    } else {
+        format!("{}|dir\n", target_dir.display())
+    }
+}
+
 impl FuseLink {
     /// Parse the first line of a fuse.link file.
     pub fn parse(content: &str) -> Option<Self> {
-        let line = content.lines().next()?.trim();
-        if line.is_empty() {
-            return None;
-        }
-        let path = line.split_once('|').map_or(line, |(p, _)| p);
-        Some(Self {
-            target_dir: PathBuf::from(path),
-        })
+        parse_fuse_link_with_kind(content).map(|(link, _)| link)
     }
 
     /// Serialise back to the on-disk format.
@@ -85,12 +105,13 @@ pub(crate) enum FuseOutcome<T> {
 
 struct CachedFuseLink {
     link: Arc<FuseLink>,
+    is_pack: bool,
     root_has_extra: AtomicU8,
     extra_probe_lock: AsyncMutex<()>,
 }
 
 impl CachedFuseLink {
-    fn new(link: Arc<FuseLink>, root_has_extra: Option<bool>) -> Self {
+    fn new(link: Arc<FuseLink>, is_pack: bool, root_has_extra: Option<bool>) -> Self {
         let state = match root_has_extra {
             None => ROOT_EXTRA_UNKNOWN,
             Some(false) => ROOT_EXTRA_FALSE,
@@ -98,6 +119,7 @@ impl CachedFuseLink {
         };
         Self {
             link,
+            is_pack,
             root_has_extra: AtomicU8::new(state),
             extra_probe_lock: AsyncMutex::new(()),
         }
@@ -161,47 +183,95 @@ impl FuseFs {
         self.pack_cache.evict_prefix(pack_path);
     }
 
-    /// Batch-invalidate removed `fuse.link` directories in one lock pass,
-    /// resetting any ancestor package's `root_has_extra` bit so future lookups re-check.
-    pub(crate) fn invalidate_removed_links(&self, removed_fuse_dirs: &[PathBuf]) {
-        if removed_fuse_dirs.is_empty() {
-            return;
-        }
+    /// Invalidate omitted `fuse.link` directories in one lock pass.
+    ///
+    /// - `absent_dirs`: directories confirmed absent on disk (updates existing
+    ///   LRU entries in place to `LinkState::Absent` without inserting new keys).
+    /// - `evict_dirs`: directories whose removal failed with a non-NotFound error
+    ///   (drops existing entries so subsequent reads re-probe disk).
+    /// - `did_disk_remove`: whether any OPFS file/dir entry was actually removed.
+    pub(crate) fn invalidate_omitted_links(
+        &self,
+        absent_dirs: &[PathBuf],
+        evict_dirs: &[PathBuf],
+        did_disk_remove: bool,
+    ) {
         self.state.generation.fetch_add(1, Ordering::Release);
+
+        let absent_paths: Vec<PathBuf> = absent_dirs.iter().map(|d| d.join("fuse.link")).collect();
+        let evict_paths: Vec<PathBuf> = evict_dirs.iter().map(|d| d.join("fuse.link")).collect();
+        let mut had_present = false;
+
         {
             let mut links = self.state.links.lock();
-            for dir in removed_fuse_dirs {
-                let fuse_link_path = dir.join("fuse.link");
-                links.insert(fuse_link_path, LinkState::Absent);
-            }
-            links.retain(|fuse_link_path, state| {
-                let Some(fuse_dir) = fuse_link_path.parent() else {
-                    return true;
-                };
-                if let LinkState::Present(entry) = state
-                    && removed_fuse_dirs
-                        .iter()
-                        .any(|removed| removed.starts_with(fuse_dir) && removed != fuse_dir)
-                {
-                    entry
-                        .root_has_extra
-                        .store(ROOT_EXTRA_UNKNOWN, Ordering::Release);
+            if links.is_empty() {
+                drop(links);
+                if did_disk_remove {
+                    pack::opfs_io::bump_opfs_handle_epoch();
                 }
-                true
-            });
+                return;
+            }
+
+            let mut affected_ancestors: HashSet<PathBuf> = HashSet::new();
+            for dir in absent_dirs.iter().chain(evict_dirs.iter()) {
+                let mut cur = dir.parent();
+                while let Some(anc) = cur {
+                    if !affected_ancestors.insert(anc.to_path_buf()) {
+                        break;
+                    }
+                    cur = anc.parent();
+                }
+            }
+
+            for path in &absent_paths {
+                if let Some(slot) = links.get_mut(path) {
+                    if matches!(slot, LinkState::Present(_)) {
+                        had_present = true;
+                    }
+                    *slot = LinkState::Absent;
+                }
+            }
+
+            for path in &evict_paths {
+                if let Some(prev) = links.remove(path)
+                    && matches!(prev, LinkState::Present(_))
+                {
+                    had_present = true;
+                }
+            }
+
+            if !affected_ancestors.is_empty() {
+                links.retain(|fuse_link_path, state| {
+                    if let LinkState::Present(entry) = state
+                        && let Some(fuse_dir) = fuse_link_path.parent()
+                        && affected_ancestors.contains(fuse_dir)
+                    {
+                        entry
+                            .root_has_extra
+                            .store(ROOT_EXTRA_UNKNOWN, Ordering::Release);
+                    }
+                    true
+                });
+            }
         }
-        pack::opfs_io::bump_opfs_handle_epoch();
+
+        if did_disk_remove || had_present {
+            pack::opfs_io::bump_opfs_handle_epoch();
+        }
     }
 
     /// Create a fuse link: write `fuse.link` under `dst` pointing to `target_dir`.
     pub async fn create_fuse_link(&self, target_dir: &Path, dst: &Path) -> Result<()> {
-        self.create_fuse_link_with_hint(target_dir, dst, false, None, false)
+        let is_pack = target_dir.extension().and_then(|s| s.to_str()) == Some("pack");
+        self.create_fuse_link_with_hint(target_dir, dst, false, None, is_pack)
             .await
     }
 
-    /// Create a fuse link, optionally skipping the pre-write read on cold install,
-    /// seeding the known `root_has_extra` bit, and allowing legacy loose-file cleanup
-    /// strictly inside validated `node_modules/<pkg>` directories.
+    /// Create a fuse link, optionally skipping the pre-write read on cold install
+    /// and seeding the known `root_has_extra` bit.
+    ///
+    /// Single-ownership invariant: `fuse.link` never deletes non-`fuse.link` files
+    /// inside `dst`, preserving user-created files and nested `node_modules/`.
     ///
     /// Note: does NOT bump global `generation` because `LinkState` unifies positive
     /// and negative entries under one lock — writes overwrite unconditionally while
@@ -212,14 +282,14 @@ impl FuseFs {
         dst: &Path,
         skip_existing_read: bool,
         root_has_extra: Option<bool>,
-        allow_legacy_cleanup: bool,
+        is_pack: bool,
     ) -> Result<()> {
         let normalized_dst = normalize_with_cwd(dst);
         let fuse_link_path = normalized_dst.join("fuse.link");
         let link = Arc::new(FuseLink {
             target_dir: target_dir.to_path_buf(),
         });
-        let link_content = link.to_content();
+        let link_content = format_fuse_link_content(target_dir, is_pack);
 
         if skip_existing_read {
             tokio_fs_ext::create_dir_all(&normalized_dst).await?;
@@ -227,26 +297,14 @@ impl FuseFs {
         } else {
             let existing = tokio_fs_ext::read(&fuse_link_path).await.ok();
             if existing.is_none() {
-                let dir_exists = tokio_fs_ext::metadata(&normalized_dst)
-                    .await
-                    .map(|m| m.is_dir())
-                    .unwrap_or(false);
-                if dir_exists {
-                    if allow_legacy_cleanup && is_valid_node_modules_package_dir(&normalized_dst) {
-                        // Migrating from legacy extracted loose files to `.pack`:
-                        // purge stale direct entries while preserving nested `node_modules/`.
-                        clean_legacy_loose_entries(&normalized_dst).await;
-                    }
-                } else {
-                    tokio_fs_ext::create_dir_all(&normalized_dst).await?;
-                }
+                tokio_fs_ext::create_dir_all(&normalized_dst).await?;
             }
             if existing.as_deref() != Some(link_content.as_bytes()) {
                 tokio_fs_ext::write(&fuse_link_path, &link_content).await?;
             }
         }
 
-        let cached = Arc::new(CachedFuseLink::new(link, root_has_extra));
+        let cached = Arc::new(CachedFuseLink::new(link, is_pack, root_has_extra));
         self.state
             .links
             .lock()
@@ -285,6 +343,14 @@ impl FuseFs {
         &self,
         prepared: &Path,
     ) -> Result<FuseOutcome<Bytes>> {
+        self.try_read_outcome_prepared_inner(prepared, 0).await
+    }
+
+    async fn try_read_outcome_prepared_inner(
+        &self,
+        prepared: &Path,
+        depth: usize,
+    ) -> Result<FuseOutcome<Bytes>> {
         let Some(resolved) = self.resolve(prepared).await? else {
             return Ok(FuseOutcome::NotManaged);
         };
@@ -299,11 +365,19 @@ impl FuseFs {
             ));
         }
 
-        if !resolved.entry.link.is_pack() {
-            let legacy_target = resolved.entry.link.target_dir.join(&rel_key);
-            return match tokio_fs_ext::read(&legacy_target).await {
-                Ok(bytes) => Ok(FuseOutcome::Hit(Bytes::from(bytes))),
-                Err(e) if e.kind() == ErrorKind::NotFound => {
+        if !resolved.entry.is_pack {
+            if depth >= MAX_FUSE_LINK_DEPTH {
+                return Err(Error::new(
+                    ErrorKind::InvalidInput,
+                    format!("fuse.link recursion limit exceeded: {}", prepared.display()),
+                ));
+            }
+            let hop_target = resolved.entry.link.target_dir.join(&rel_key);
+            let nested =
+                Box::pin(self.try_read_outcome_prepared_inner(&hop_target, depth + 1)).await?;
+            return match nested {
+                FuseOutcome::Hit(bytes) => Ok(FuseOutcome::Hit(bytes)),
+                FuseOutcome::DefiniteNotFound => {
                     if !self
                         .ensure_root_has_extra(&resolved.fuse_dir, &resolved.entry)
                         .await
@@ -313,7 +387,20 @@ impl FuseFs {
                         Ok(FuseOutcome::NotManaged)
                     }
                 }
-                Err(e) => Err(e),
+                FuseOutcome::NotManaged => match tokio_fs_ext::read(&hop_target).await {
+                    Ok(bytes) => Ok(FuseOutcome::Hit(Bytes::from(bytes))),
+                    Err(e) if e.kind() == ErrorKind::NotFound => {
+                        if !self
+                            .ensure_root_has_extra(&resolved.fuse_dir, &resolved.entry)
+                            .await
+                        {
+                            Ok(FuseOutcome::DefiniteNotFound)
+                        } else {
+                            Ok(FuseOutcome::NotManaged)
+                        }
+                    }
+                    Err(e) => Err(e),
+                },
             };
         }
 
@@ -342,6 +429,14 @@ impl FuseFs {
         &self,
         prepared: &Path,
     ) -> Result<FuseOutcome<Vec<DirEntry>>> {
+        self.try_read_dir_outcome_prepared_inner(prepared, 0).await
+    }
+
+    async fn try_read_dir_outcome_prepared_inner(
+        &self,
+        prepared: &Path,
+        depth: usize,
+    ) -> Result<FuseOutcome<Vec<DirEntry>>> {
         let Some(resolved) = self.resolve(prepared).await? else {
             return Ok(FuseOutcome::NotManaged);
         };
@@ -349,34 +444,56 @@ impl FuseFs {
         let Some(rel_key) = normalize_rel_path(&resolved.relative) else {
             return Ok(FuseOutcome::NotManaged);
         };
-        let target_entries: Vec<DirEntry> = if !resolved.entry.link.is_pack() {
-            let legacy_dir = if rel_key.is_empty() {
+        let target_entries: Vec<DirEntry> = if !resolved.entry.is_pack {
+            if depth >= MAX_FUSE_LINK_DEPTH {
+                return Err(Error::new(
+                    ErrorKind::InvalidInput,
+                    format!("fuse.link recursion limit exceeded: {}", prepared.display()),
+                ));
+            }
+            let hop_dir = if rel_key.is_empty() {
                 resolved.entry.link.target_dir.clone()
             } else {
                 resolved.entry.link.target_dir.join(&rel_key)
             };
-            match read_dir_direct(&legacy_dir).await {
-                Ok(entries) => entries
-                    .into_iter()
-                    .filter_map(|e| {
-                        let name = e.file_name();
-                        let ft = e.file_type().ok()?;
-                        // Remap entry paths back to the project's virtual location
-                        // so callers never see shared `/stores/...` paths.
-                        Some(DirEntry::new(prepared.join(&name), name, ft))
-                    })
-                    .collect(),
-                Err(e) if e.kind() == ErrorKind::NotFound => {
-                    if !self
-                        .ensure_root_has_extra(&resolved.fuse_dir, &resolved.entry)
-                        .await
-                    {
-                        return Ok(FuseOutcome::DefiniteNotFound);
+            let raw_entries =
+                match Box::pin(self.try_read_dir_outcome_prepared_inner(&hop_dir, depth + 1))
+                    .await?
+                {
+                    FuseOutcome::Hit(entries) => entries,
+                    FuseOutcome::DefiniteNotFound => {
+                        if !self
+                            .ensure_root_has_extra(&resolved.fuse_dir, &resolved.entry)
+                            .await
+                        {
+                            return Ok(FuseOutcome::DefiniteNotFound);
+                        }
+                        return Ok(FuseOutcome::NotManaged);
                     }
-                    return Ok(FuseOutcome::NotManaged);
-                }
-                Err(e) => return Err(e),
-            }
+                    FuseOutcome::NotManaged => match read_dir_direct(&hop_dir).await {
+                        Ok(entries) => entries,
+                        Err(e) if e.kind() == ErrorKind::NotFound => {
+                            if !self
+                                .ensure_root_has_extra(&resolved.fuse_dir, &resolved.entry)
+                                .await
+                            {
+                                return Ok(FuseOutcome::DefiniteNotFound);
+                            }
+                            return Ok(FuseOutcome::NotManaged);
+                        }
+                        Err(e) => return Err(e),
+                    },
+                };
+            raw_entries
+                .into_iter()
+                .filter_map(|e| {
+                    let name = e.file_name();
+                    let ft = e.file_type().ok()?;
+                    // Remap entry paths back to the project's virtual location
+                    // so callers never see target/store paths.
+                    Some(DirEntry::new(prepared.join(&name), name, ft))
+                })
+                .collect()
         } else {
             let pack_path = &resolved.entry.link.target_dir;
             let index = self.pack_cache.get_or_load_index(pack_path).await?;
@@ -452,6 +569,14 @@ impl FuseFs {
         &self,
         prepared: &Path,
     ) -> Result<FuseOutcome<Metadata>> {
+        self.try_metadata_outcome_prepared_inner(prepared, 0).await
+    }
+
+    async fn try_metadata_outcome_prepared_inner(
+        &self,
+        prepared: &Path,
+        depth: usize,
+    ) -> Result<FuseOutcome<Metadata>> {
         let Some(resolved) = self.resolve(prepared).await? else {
             return Ok(FuseOutcome::NotManaged);
         };
@@ -459,13 +584,37 @@ impl FuseFs {
         let Some(rel_key) = normalize_rel_path(&resolved.relative) else {
             return Ok(FuseOutcome::NotManaged);
         };
-        if !resolved.entry.link.is_pack() {
-            let legacy_target = if rel_key.is_empty() {
+        if !resolved.entry.is_pack {
+            if depth >= MAX_FUSE_LINK_DEPTH {
+                return Err(Error::new(
+                    ErrorKind::InvalidInput,
+                    format!("fuse.link recursion limit exceeded: {}", prepared.display()),
+                ));
+            }
+            let hop_target = if rel_key.is_empty() {
                 resolved.entry.link.target_dir.clone()
             } else {
                 resolved.entry.link.target_dir.join(&rel_key)
             };
-            return match tokio_fs_ext::metadata(&legacy_target).await {
+            if !rel_key.is_empty() {
+                match Box::pin(self.try_metadata_outcome_prepared_inner(&hop_target, depth + 1))
+                    .await?
+                {
+                    FuseOutcome::Hit(meta) => return Ok(FuseOutcome::Hit(meta)),
+                    FuseOutcome::DefiniteNotFound => {
+                        return if self
+                            .ensure_root_has_extra(&resolved.fuse_dir, &resolved.entry)
+                            .await
+                        {
+                            Ok(FuseOutcome::NotManaged)
+                        } else {
+                            Ok(FuseOutcome::DefiniteNotFound)
+                        };
+                    }
+                    FuseOutcome::NotManaged => {}
+                }
+            }
+            return match tokio_fs_ext::metadata(&hop_target).await {
                 Ok(meta) => Ok(FuseOutcome::Hit(meta)),
                 Err(e) if e.kind() == ErrorKind::NotFound => {
                     if rel_key.is_empty()
@@ -517,7 +666,8 @@ impl FuseFs {
 
     /// Pre-populate the link cache for a known fuse link (normalized absolute key).
     pub fn warm_link_cache(&self, dst: &Path, target_dir: &Path) {
-        self.warm_link_cache_with_extra(dst, target_dir, None);
+        let is_pack = target_dir.extension().and_then(|s| s.to_str()) == Some("pack");
+        self.warm_link_cache_with_extra(dst, target_dir, None, is_pack);
     }
 
     pub(crate) fn warm_link_cache_with_extra(
@@ -525,6 +675,7 @@ impl FuseFs {
         dst: &Path,
         target_dir: &Path,
         root_has_extra: Option<bool>,
+        is_pack: bool,
     ) {
         let normalized_dst = normalize_with_cwd(dst);
         let Some(fuse_link_path) = locate_fuse_link_file(&normalized_dst) else {
@@ -534,6 +685,7 @@ impl FuseFs {
             Arc::new(FuseLink {
                 target_dir: target_dir.to_path_buf(),
             }),
+            is_pack,
             root_has_extra,
         ));
         self.state
@@ -690,8 +842,9 @@ impl FuseFs {
                 state_arc.link_disk_reads.fetch_add(1, Ordering::Relaxed);
 
                 let resolved = match tokio_fs_ext::read_to_string(&key).await {
-                    Ok(content) => FuseLink::parse(&content)
-                        .map(|link| Arc::new(CachedFuseLink::new(Arc::new(link), None))),
+                    Ok(content) => parse_fuse_link_with_kind(&content).map(|(link, is_pack)| {
+                        Arc::new(CachedFuseLink::new(Arc::new(link), is_pack, None))
+                    }),
                     Err(e) => {
                         if e.kind() == ErrorKind::NotFound {
                             let mut links = state_arc.links.lock();
@@ -817,44 +970,6 @@ async fn read_dir_direct(path: &Path) -> Result<Vec<DirEntry>> {
     tokio_fs_ext::read_dir(path).await?.collect()
 }
 
-/// Remove direct legacy extracted loose entries under `dir` while preserving
-/// nested `node_modules/` directories (which may already contain concurrent
-/// child packages) and `fuse.link`.
-async fn clean_legacy_loose_entries(dir: &Path) {
-    if !is_valid_node_modules_package_dir(dir) {
-        tracing::warn!(
-            "refusing legacy loose-entry cleanup outside node_modules package dir: {}",
-            dir.display()
-        );
-        return;
-    }
-    let Ok(entries) = read_dir_direct(dir).await else {
-        return;
-    };
-    for entry in entries {
-        let name = entry.file_name();
-        let name_str = name.to_string_lossy();
-        if name_str == "node_modules" || name_str == "fuse.link" {
-            continue;
-        }
-        let path = entry.path();
-        let is_dir = entry
-            .file_type()
-            .map(|ft| ft == FileType::Directory)
-            .unwrap_or(false);
-        let res = if is_dir {
-            tokio_fs_ext::remove_dir_all(&path).await
-        } else {
-            tokio_fs_ext::remove_file(&path).await
-        };
-        if let Err(e) = res
-            && e.kind() != ErrorKind::NotFound
-        {
-            tracing::warn!("failed to remove legacy entry {}: {e}", path.display());
-        }
-    }
-}
-
 // ── tests ────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
@@ -877,6 +992,20 @@ mod tests {
                 .target_dir,
             PathBuf::from("/stores/lodash/-/lodash-4.17.21.tgz")
         );
+        let (dir_link, is_pack) =
+            parse_fuse_link_with_kind("/proj/packages/foo.pack|dir\n").unwrap();
+        assert_eq!(
+            dir_link.target_dir,
+            PathBuf::from("/proj/packages/foo.pack")
+        );
+        assert!(!is_pack);
+        let (pack_link, is_pack) =
+            parse_fuse_link_with_kind("/stores/foo/-/foo-1.0.0.pack\n").unwrap();
+        assert_eq!(
+            pack_link.target_dir,
+            PathBuf::from("/stores/foo/-/foo-1.0.0.pack")
+        );
+        assert!(is_pack);
         assert!(FuseLink::parse("  \n").is_none());
         let link = FuseLink {
             target_dir: PathBuf::from("/stores/foo/-/foo-1.0.0"),
@@ -914,10 +1043,10 @@ mod tests {
     }
 
     #[wasm_bindgen_test]
-    async fn test_legacy_loose_node_modules_cleanup_preserves_nested() {
+    async fn test_single_ownership_preserves_extra_files_and_nested() {
         use crate::archive::{PackFile, gzip};
 
-        let base = Path::new("/test_legacy_loose_cleanup");
+        let base = Path::new("/test_single_ownership_fuse");
         let _ = tokio_fs_ext::remove_dir_all(base).await;
         let pack_path = base.join("stores/pkg-a/-/pkg-a-2.0.0-abc.pack");
         let pkg_a_dst = base.join("node_modules/pkg-a");
@@ -932,14 +1061,15 @@ mod tests {
             .await
             .unwrap();
 
-        // Seed legacy loose files and a nested child package's fuse.link.
+        // Seed existing non-fuse.link files (e.g. user-note / preserved local files)
+        // and a nested child package's fuse.link.
         tokio_fs_ext::create_dir_all(&pkg_a_dst.join("old-sub"))
             .await
             .unwrap();
-        tokio_fs_ext::write(&pkg_a_dst.join("stale-old.txt"), b"STALE")
+        tokio_fs_ext::write(&pkg_a_dst.join("extra-local.txt"), b"KEEP_EXTRA")
             .await
             .unwrap();
-        tokio_fs_ext::write(&pkg_a_dst.join("old-sub/legacy.js"), b"OLD")
+        tokio_fs_ext::write(&pkg_a_dst.join("old-sub/legacy.js"), b"KEEP_SUB")
             .await
             .unwrap();
         tokio_fs_ext::create_dir_all(nested_link.parent().unwrap())
@@ -954,17 +1084,21 @@ mod tests {
             .await
             .unwrap();
 
-        assert!(
-            tokio_fs_ext::metadata(&pkg_a_dst.join("stale-old.txt"))
+        // Single-ownership invariant: fuse.link never deletes non-fuse.link entries.
+        assert_eq!(
+            tokio_fs_ext::read(&pkg_a_dst.join("extra-local.txt"))
                 .await
-                .is_err()
+                .unwrap(),
+            b"KEEP_EXTRA"
         );
-        assert!(
-            tokio_fs_ext::metadata(&pkg_a_dst.join("old-sub"))
+        assert_eq!(
+            tokio_fs_ext::read(&pkg_a_dst.join("old-sub/legacy.js"))
                 .await
-                .is_err()
+                .unwrap(),
+            b"KEEP_SUB"
         );
         assert!(tokio_fs_ext::metadata(&nested_link).await.is_ok());
+        // Pack entry wins for managed paths.
         assert_eq!(
             fs.try_read(&pkg_a_dst.join("index.js"))
                 .await
@@ -973,12 +1107,6 @@ mod tests {
                 .as_ref(),
             b"NEW_PACK_V2"
         );
-        assert!(matches!(
-            fs.try_read_outcome_prepared(&pkg_a_dst.join("stale-old.txt"))
-                .await
-                .unwrap(),
-            FuseOutcome::NotManaged | FuseOutcome::DefiniteNotFound
-        ));
 
         fs.clear();
         let _ = tokio_fs_ext::remove_dir_all(base).await;
@@ -1012,7 +1140,7 @@ mod tests {
             .unwrap();
 
         let fs = FuseFs::new(100);
-        fs.create_fuse_link_with_hint(&pack_path, &pkg_dst, true, Some(false), false)
+        fs.create_fuse_link_with_hint(&pack_path, &pkg_dst, true, Some(false), true)
             .await
             .unwrap();
         assert!(

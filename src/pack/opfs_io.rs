@@ -311,3 +311,23 @@ pub(crate) async fn read_blob_range_resilient(
     }
     unreachable!()
 }
+
+/// Remove a file directly via a freshly resolved OPFS directory handle, bypassing
+/// `tokio-fs-ext`'s cached parent handles (which can go stale across browser tabs).
+pub(crate) async fn remove_file_direct(path: &Path) -> io::Result<()> {
+    let virt = virtualize_path(path)?;
+    let parent = virt
+        .parent()
+        .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "path has no parent"))?;
+    let file_name = virt
+        .file_name()
+        .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "path has no file name"))?
+        .to_string_lossy();
+
+    evict_dir_chain(parent);
+    let dir = open_dir_handle(parent, false, true).await?;
+    JsFuture::from(dir.remove_entry(&file_name))
+        .await
+        .map_err(opfs_err)?;
+    Ok(())
+}

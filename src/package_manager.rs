@@ -18,7 +18,10 @@ use crate::error::OpfsError;
 use crate::fuse_fs::FuseFs;
 use crate::pack::{self, PackWriteError};
 use crate::package_lock::{LockPackage, PackageLock};
-use crate::path_util::{absolutize, is_valid_lockfile_target};
+use crate::path_util::{
+    absolutize, is_valid_lockfile_target, lexical_normalize, normalize_workspace_entry_key,
+    resolve_workspace_link_target,
+};
 use crate::store::Store;
 
 pub(crate) const DEFAULT_MAX_CONCURRENT_EXTRACTS: usize = 4;
@@ -55,6 +58,20 @@ struct PackageGroup {
     integrity: Option<String>,
     shasum: Option<String>,
     target_paths: Vec<String>,
+}
+
+struct WorkspaceLink {
+    target_path: String,
+    dst: PathBuf,
+    target_abs: PathBuf,
+}
+
+struct LockInstallPlan {
+    groups: HashMap<String, PackageGroup>,
+    workspace_links: Vec<WorkspaceLink>,
+    nested_parent_abs: HashSet<PathBuf>,
+    omitted_targets: Vec<String>,
+    active_abs_targets: HashSet<PathBuf>,
 }
 
 // ── iterative, cancel-safe, soft-bounded byte budget semaphore ───────────
@@ -209,32 +226,68 @@ fn should_skip_platform_binary(pkg: &LockPackage) -> bool {
     pkg.is_optional() && (pkg.os.is_some() || pkg.cpu.is_some())
 }
 
-fn collect_package_groups(
+fn record_nested_parents(path: &str, cwd: &Path, nested_parent_abs: &mut HashSet<PathBuf>) {
+    let mut search = path;
+    while let Some((parent, _)) = search.rsplit_once("/node_modules/") {
+        nested_parent_abs.insert(absolutize(Path::new(parent), cwd));
+        search = parent;
+    }
+}
+
+fn build_install_plan(
     lock: &PackageLock,
     omit: &[OmitType],
-) -> (HashMap<String, PackageGroup>, HashSet<String>, Vec<String>) {
+    cwd: &Path,
+) -> Result<LockInstallPlan, OpfsError> {
     let mut groups: HashMap<String, PackageGroup> = HashMap::new();
-    let mut nested_parent_paths: HashSet<String> = HashSet::new();
-    let mut omitted_target_paths: Vec<String> = Vec::new();
-    let mut active_keys: HashSet<String> = HashSet::new();
+    let mut workspace_links: Vec<WorkspaceLink> = Vec::new();
+    let mut nested_parent_abs: HashSet<PathBuf> = HashSet::new();
+    let mut omitted_targets: Vec<String> = Vec::new();
+    let mut active_abs_targets: HashSet<PathBuf> = HashSet::new();
 
     for (path, pkg) in lock.packages.iter().filter(|(p, _)| !p.is_empty()) {
-        if pkg.link == Some(true) {
-            continue;
-        }
         if !is_valid_lockfile_target(path) {
             tracing::warn!("skipping non-dependency lockfile target: {path}");
             continue;
         }
-        if should_omit(pkg, omit) || should_skip_platform_binary(pkg) {
-            omitted_target_paths.push(path.clone());
+        let dst = absolutize(Path::new(path), cwd);
+
+        if pkg.link == Some(true) {
+            let linked_pkg = pkg
+                .resolved
+                .as_deref()
+                .and_then(normalize_workspace_entry_key)
+                .and_then(|key| lock.packages.get(&key));
+            let omitted = should_omit(pkg, omit)
+                || should_skip_platform_binary(pkg)
+                || linked_pkg
+                    .is_some_and(|lp| should_omit(lp, omit) || should_skip_platform_binary(lp));
+            if omitted {
+                omitted_targets.push(path.clone());
+                continue;
+            }
+            let Some(raw_resolved) = pkg.resolved.as_deref() else {
+                return Err(OpfsError::Other(format!(
+                    "workspace link {path} is missing resolved target"
+                )));
+            };
+            let target_abs =
+                resolve_workspace_link_target(raw_resolved, cwd, &dst).map_err(|reason| {
+                    OpfsError::Other(format!("invalid workspace link {path}: {reason}"))
+                })?;
+            record_nested_parents(path, cwd, &mut nested_parent_abs);
+            active_abs_targets.insert(dst.clone());
+            workspace_links.push(WorkspaceLink {
+                target_path: path.clone(),
+                dst,
+                target_abs,
+            });
             continue;
         }
 
-        let mut search = path.as_str();
-        while let Some((parent, _)) = search.rsplit_once("/node_modules/") {
-            nested_parent_paths.insert(parent.to_string());
-            search = parent;
+        if should_omit(pkg, omit) || should_skip_platform_binary(pkg) {
+            omitted_targets.push(path.clone());
+            continue;
         }
 
         let name = pkg.get_name(path).into_owned();
@@ -242,12 +295,14 @@ fn collect_package_groups(
         let tgz_url = match &pkg.resolved {
             Some(u) => u.clone(),
             None => {
-                tracing::warn!("{name}@{version}: no resolved URL, skipping");
+                tracing::warn!("{name}@{version}: no resolved URL, pruning stale link if present");
+                omitted_targets.push(path.clone());
                 continue;
             }
         };
 
-        active_keys.insert(path.clone());
+        record_nested_parents(path, cwd, &mut nested_parent_abs);
+        active_abs_targets.insert(dst);
         groups
             .entry(tgz_url.clone())
             .or_insert_with(|| PackageGroup {
@@ -262,8 +317,19 @@ fn collect_package_groups(
             .push(path.clone());
     }
 
-    omitted_target_paths.retain(|p| !active_keys.contains(p));
-    (groups, nested_parent_paths, omitted_target_paths)
+    let mut seen_omitted: HashSet<String> = HashSet::new();
+    omitted_targets.retain(|p| {
+        let dst = absolutize(Path::new(p), cwd);
+        !active_abs_targets.contains(&dst) && seen_omitted.insert(p.clone())
+    });
+
+    Ok(LockInstallPlan {
+        groups,
+        workspace_links,
+        nested_parent_abs,
+        omitted_targets,
+        active_abs_targets,
+    })
 }
 
 async fn try_remove_empty_parent_dirs(cwd: &Path, start: &Path) {
@@ -292,17 +358,26 @@ async fn prune_omitted_targets(
     omitted_targets: &[String],
     active_abs_targets: &HashSet<PathBuf>,
     is_cold_root_nm: bool,
-) {
+) -> Result<(), OpfsError> {
     if omitted_targets.is_empty() {
-        return;
+        return Ok(());
     }
+
+    let root_nm = cwd.join("node_modules");
+    let mut absent_dirs: Vec<PathBuf> = Vec::new();
+    let mut evict_dirs: Vec<PathBuf> = Vec::new();
+    let mut did_disk_remove = false;
+    let mut first_err: Option<OpfsError> = None;
 
     let mut candidates: Vec<(usize, PathBuf)> = omitted_targets
         .iter()
-        .filter(|target| !(is_cold_root_nm && target.starts_with("node_modules/")))
         .filter_map(|target| {
             let dst = absolutize(Path::new(target), cwd);
             if active_abs_targets.contains(&dst) {
+                return None;
+            }
+            if is_cold_root_nm && dst.starts_with(&root_nm) {
+                absent_dirs.push(dst);
                 return None;
             }
             let depth = dst.components().count();
@@ -313,22 +388,76 @@ async fn prune_omitted_targets(
     // Remove deeper nested dependencies before their parent package directories.
     candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
 
-    let mut removed_dirs: Vec<PathBuf> = Vec::new();
+    const BACKOFF_MS: [u64; 3] = [20, 40, 80];
     for (_, dst) in candidates {
         let fuse_link_path = dst.join("fuse.link");
-        if tokio_fs_ext::metadata(&fuse_link_path).await.is_err() {
-            continue;
+        let mut outcome: Result<bool, std::io::Error> = Ok(false);
+
+        for attempt in 0..=BACKOFF_MS.len() {
+            if attempt > 0 {
+                wasmtimer::tokio::sleep(std::time::Duration::from_millis(BACKOFF_MS[attempt - 1]))
+                    .await;
+            }
+
+            match tokio_fs_ext::remove_file(&fuse_link_path).await {
+                Ok(()) => {
+                    outcome = Ok(true);
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    outcome = Ok(false);
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => {
+                    match pack::opfs_io::remove_file_direct(&fuse_link_path).await {
+                        Ok(()) => {
+                            outcome = Ok(true);
+                            break;
+                        }
+                        Err(de) if de.kind() == std::io::ErrorKind::NotFound => {
+                            outcome = Ok(false);
+                            break;
+                        }
+                        Err(de) => {
+                            outcome = Err(de);
+                        }
+                    }
+                }
+                Err(e) => {
+                    outcome = Err(e);
+                }
+            }
         }
-        if tokio_fs_ext::remove_file(&fuse_link_path).await.is_ok() {
-            removed_dirs.push(dst.clone());
-            // Non-recursive remove: keeps any user-created files or nested deps intact.
-            if tokio_fs_ext::remove_dir(&dst).await.is_ok() {
-                try_remove_empty_parent_dirs(cwd, &dst).await;
+
+        match outcome {
+            Ok(removed) => {
+                absent_dirs.push(dst.clone());
+                if removed {
+                    did_disk_remove = true;
+                    // Non-recursive remove: keeps any user-created files or nested deps intact.
+                    if tokio_fs_ext::remove_dir(&dst).await.is_ok() {
+                        try_remove_empty_parent_dirs(cwd, &dst).await;
+                    }
+                }
+            }
+            Err(e) => {
+                evict_dirs.push(dst.clone());
+                if first_err.is_none() {
+                    first_err = Some(OpfsError::Io(std::io::Error::new(
+                        e.kind(),
+                        format!("failed to remove omitted {}: {e}", fuse_link_path.display()),
+                    )));
+                }
             }
         }
     }
 
-    fuse.invalidate_removed_links(&removed_dirs);
+    fuse.invalidate_omitted_links(&absent_dirs, &evict_dirs, did_disk_remove);
+
+    if let Some(err) = first_err {
+        return Err(err);
+    }
+    Ok(())
 }
 
 // ── public entry point ───────────────────────────────────────────────────
@@ -341,55 +470,96 @@ pub(crate) async fn install(
     opts: &InstallOptions,
     ctx: &InstallContext,
 ) -> Result<(), OpfsError> {
-    let (groups, nested_parent_paths, omitted_target_paths) =
-        collect_package_groups(lock, &opts.omit);
-    if groups.is_empty() && omitted_target_paths.is_empty() {
+    let cwd = lexical_normalize(&ctx.cwd);
+    let plan = build_install_plan(lock, &opts.omit, &cwd)?;
+    if plan.groups.is_empty() && plan.workspace_links.is_empty() && plan.omitted_targets.is_empty()
+    {
         return Ok(());
+    }
+
+    // Fail fast on missing or non-directory workspace link targets before pruning
+    // existing packages or starting downloads.
+    for link in &plan.workspace_links {
+        let meta = tokio_fs_ext::metadata(&link.target_abs)
+            .await
+            .map_err(|e| {
+                OpfsError::Other(format!(
+                    "workspace link target missing for {} -> {}: {e}",
+                    link.target_path,
+                    link.target_abs.display()
+                ))
+            })?;
+        if !meta.is_dir() {
+            return Err(OpfsError::Other(format!(
+                "workspace link target is not a directory for {} -> {}",
+                link.target_path,
+                link.target_abs.display()
+            )));
+        }
     }
 
     let max_downloads = ctx.max_concurrent_downloads.max(1);
     let max_extracts = ctx.max_concurrent_extracts.max(1);
     let pipeline_concurrency = max_downloads.max(max_extracts);
-    let is_cold_node_modules = tokio_fs_ext::metadata(&ctx.cwd.join("node_modules"))
-        .await
-        .is_err();
-    let is_cold_store = tokio_fs_ext::metadata(store.root()).await.is_err();
+    let root_nm = cwd.join("node_modules");
+    let is_cold_node_modules = matches!(
+        tokio_fs_ext::metadata(&root_nm).await,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound
+    );
+    let is_cold_store = matches!(
+        tokio_fs_ext::metadata(store.root()).await,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound
+    );
 
-    let active_abs_targets: HashSet<PathBuf> = groups
-        .values()
-        .flat_map(|g| {
-            g.target_paths
-                .iter()
-                .map(|t| absolutize(Path::new(t), &ctx.cwd))
-        })
-        .collect();
     prune_omitted_targets(
         fuse,
-        &ctx.cwd,
-        &omitted_target_paths,
-        &active_abs_targets,
+        &cwd,
+        &plan.omitted_targets,
+        &plan.active_abs_targets,
         is_cold_node_modules,
     )
-    .await;
+    .await?;
 
-    if groups.is_empty() {
+    for link in &plan.workspace_links {
+        let under_root_nm = link.dst.starts_with(&root_nm);
+        let skip_read = is_cold_node_modules && under_root_nm;
+        let root_has_extra = if plan.nested_parent_abs.contains(&link.dst) {
+            Some(true)
+        } else if is_cold_node_modules && under_root_nm {
+            Some(false)
+        } else {
+            None
+        };
+        fuse.create_fuse_link_with_hint(
+            &link.target_abs,
+            &link.dst,
+            skip_read,
+            root_has_extra,
+            false,
+        )
+        .await
+        .map_err(|e| OpfsError::Other(format!("workspace link for {}: {e}", link.target_path)))?;
+    }
+
+    if plan.groups.is_empty() {
         return Ok(());
     }
 
     let download_sem = Semaphore::new(max_downloads);
     let extract_sem = Semaphore::new(max_extracts);
     let byte_budget = ByteBudgetSemaphore::new(ctx.max_in_flight_bytes);
-    let nested_parents = &nested_parent_paths;
+    let nested_parents = &plan.nested_parent_abs;
 
-    let results: Vec<_> = stream::iter(groups.into_values().map(|group| {
+    let results: Vec<_> = stream::iter(plan.groups.into_values().map(|group| {
         let download_sem = &download_sem;
         let extract_sem = &extract_sem;
         let byte_budget = &byte_budget;
+        let cwd = &cwd;
         async move {
             install_package_group_to_pack(
                 store,
                 fuse,
-                &ctx.cwd,
+                cwd,
                 download_sem,
                 extract_sem,
                 byte_budget,
@@ -545,7 +715,7 @@ async fn install_package_group_to_pack(
     byte_budget: &ByteBudgetSemaphore,
     is_cold_node_modules: bool,
     is_cold_store: bool,
-    nested_parents: &HashSet<String>,
+    nested_parents: &HashSet<PathBuf>,
     group: PackageGroup,
 ) -> std::result::Result<(), OpfsError> {
     let expected_fp =
@@ -758,23 +928,27 @@ async fn create_fuse_links(
     group: &PackageGroup,
     target_path: &Path,
     is_cold_node_modules: bool,
-    nested_parents: &HashSet<String>,
+    nested_parents: &HashSet<PathBuf>,
 ) -> std::result::Result<(), OpfsError> {
-    futures::future::try_join_all(group.target_paths.iter().map(|target| async move {
-        let dst = absolutize(Path::new(target), cwd);
-        let under_root_nm = target.starts_with("node_modules/");
-        let skip_read = is_cold_node_modules && (target == "node_modules" || under_root_nm);
-        let root_has_extra = if nested_parents.contains(target.as_str()) {
-            Some(true)
-        } else if is_cold_node_modules && under_root_nm {
-            Some(false)
-        } else {
-            None
-        };
-        fuse.create_fuse_link_with_hint(target_path, &dst, skip_read, root_has_extra, true)
-            .await
-            .map_err(|e| OpfsError::Other(format!("fuse link for {target}: {e}")))?;
-        Ok::<_, OpfsError>(())
+    let root_nm = cwd.join("node_modules");
+    futures::future::try_join_all(group.target_paths.iter().map(|target| {
+        let root_nm = &root_nm;
+        async move {
+            let dst = absolutize(Path::new(target), cwd);
+            let under_root_nm = dst.starts_with(root_nm);
+            let skip_read = is_cold_node_modules && under_root_nm;
+            let root_has_extra = if nested_parents.contains(&dst) {
+                Some(true)
+            } else if is_cold_node_modules && under_root_nm {
+                Some(false)
+            } else {
+                None
+            };
+            fuse.create_fuse_link_with_hint(target_path, &dst, skip_read, root_has_extra, true)
+                .await
+                .map_err(|e| OpfsError::Other(format!("fuse link for {target}: {e}")))?;
+            Ok::<_, OpfsError>(())
+        }
     }))
     .await?;
 
@@ -844,7 +1018,7 @@ mod tests {
     }
 
     #[wasm_bindgen_test]
-    fn test_collect_package_groups_and_omit_matrix() {
+    fn test_build_install_plan_and_omit_matrix() {
         let json = r#"{
             "name": "pack-lock",
             "version": "1.0.0",
@@ -856,22 +1030,52 @@ mod tests {
                 "node_modules/outer/node_modules/inner": { "version": "1.0.0", "resolved": "https://r/inner.tgz" },
                 "node_modules/dev-opt-native": { "version": "1.0.0", "devOptional": true, "os": ["darwin"], "resolved": "https://r/native.tgz" },
                 "node_modules/shared-prod": { "version": "1.0.0", "resolved": "https://r/shared.tgz" },
-                "node_modules/shared-dev": { "version": "1.0.0", "dev": true, "resolved": "https://r/shared.tgz" }
+                "node_modules/shared-dev": { "version": "1.0.0", "dev": true, "resolved": "https://r/shared.tgz" },
+                "packages/ws-dev": { "version": "1.0.0", "dev": true },
+                "node_modules/ws-dev": { "link": true, "resolved": "file:./packages/ws-dev/" },
+                "node_modules/no-resolved": { "version": "1.0.0" }
             }
         }"#;
+        let cwd = Path::new("/proj");
         let lock = PackageLock::from_json(json).unwrap();
-        let (all, nested, _) = collect_package_groups(&lock, &[]);
-        assert!(nested.contains("node_modules/outer"));
-        assert!(!all.contains_key("https://r/native.tgz"));
-        assert_eq!(all.len(), 3);
-
-        let (no_dev, _, omitted_dev) = collect_package_groups(&lock, &[OmitType::Dev]);
+        let all = build_install_plan(&lock, &[], cwd).unwrap();
+        assert!(
+            all.nested_parent_abs
+                .contains(&PathBuf::from("/proj/node_modules/outer"))
+        );
+        assert!(!all.groups.contains_key("https://r/native.tgz"));
+        assert_eq!(all.groups.len(), 3);
+        assert_eq!(all.workspace_links.len(), 1);
         assert_eq!(
-            no_dev["https://r/shared.tgz"].target_paths,
+            all.workspace_links[0].target_abs,
+            PathBuf::from("/proj/packages/ws-dev")
+        );
+        assert!(
+            all.omitted_targets
+                .contains(&"node_modules/no-resolved".to_string())
+        );
+
+        let no_dev = build_install_plan(&lock, &[OmitType::Dev], cwd).unwrap();
+        assert_eq!(
+            no_dev.groups["https://r/shared.tgz"].target_paths,
             vec!["node_modules/shared-prod"]
         );
-        assert!(omitted_dev.contains(&"node_modules/shared-dev".to_string()));
-        assert!(omitted_dev.contains(&"node_modules/dev-opt-native".to_string()));
+        assert!(no_dev.workspace_links.is_empty());
+        assert!(
+            no_dev
+                .omitted_targets
+                .contains(&"node_modules/ws-dev".to_string())
+        );
+        assert!(
+            no_dev
+                .omitted_targets
+                .contains(&"node_modules/shared-dev".to_string())
+        );
+        assert!(
+            no_dev
+                .omitted_targets
+                .contains(&"node_modules/dev-opt-native".to_string())
+        );
     }
 
     #[wasm_bindgen_test]
@@ -1466,7 +1670,435 @@ mod tests {
         );
         assert_eq!(tokio_fs_ext::read(&user_note).await.unwrap(), b"KEEP_ME");
 
+        // 4. Reinstalling full dependencies after omit restores dev-with-extra AND keeps user-note.txt.
+        install(&store, &fuse, &lock, &InstallOptions::default(), &ctx)
+            .await
+            .unwrap();
+        assert_eq!(
+            fuse.try_read(&cwd.join("node_modules/dev-with-extra/index.js"))
+                .await
+                .unwrap()
+                .unwrap()
+                .as_ref(),
+            b"DEV_EXTRA"
+        );
+        assert_eq!(tokio_fs_ext::read(&user_note).await.unwrap(), b"KEEP_ME");
+
         fuse.clear();
+        let _ = tokio_fs_ext::remove_dir_all(base).await;
+    }
+
+    #[wasm_bindgen_test]
+    async fn test_workspace_link_replaces_registry_supports_nested_pack_and_edits() {
+        use crate::archive::{PackFile, gzip};
+        use crate::config::Config;
+
+        let base = Path::new("/test_ws_link_switch");
+        let _ = tokio_fs_ext::remove_dir_all(base).await;
+        let store_root = base.join("stores");
+        let cwd = base.join("proj");
+        let store = Store::new(&Config {
+            store_root: store_root.clone(),
+            download_retries: 1,
+            retry_base_delay_ms: 1,
+            ..Config::default()
+        });
+        let fuse = FuseFs::new(100);
+
+        let demo_v1_url = "https://example.invalid/demo/-/demo-1.0.0.tgz";
+        let helper_v2_url = "https://example.invalid/helper/-/helper-2.0.0.tgz";
+        let seed_legacy = async |name: &str, url: &str, content: &[u8]| {
+            let tgz = gzip(&[PackFile::new("package/index.js", content.to_vec())]).unwrap();
+            let path = store.tgz_path(name, url);
+            tokio_fs_ext::create_dir_all(path.parent().unwrap())
+                .await
+                .unwrap();
+            tokio_fs_ext::write(&path, &tgz).await.unwrap();
+        };
+        seed_legacy("demo", demo_v1_url, b"REGISTRY_DEMO_V1").await;
+        seed_legacy("helper", helper_v2_url, b"NESTED_HELPER_V2").await;
+
+        let ctx = InstallContext {
+            cwd: cwd.clone(),
+            max_concurrent_downloads: 1,
+            max_concurrent_extracts: 1,
+            max_in_flight_bytes: DEFAULT_MAX_IN_FLIGHT_BYTES,
+        };
+
+        // Step 1: Install registry demo@1.0.0.
+        let v1_lock = PackageLock::from_json(&format!(
+            r#"{{
+                "name": "proj",
+                "version": "1.0.0",
+                "lockfileVersion": 3,
+                "requires": true,
+                "packages": {{
+                    "": {{ "name": "proj", "version": "1.0.0" }},
+                    "node_modules/demo": {{
+                        "version": "1.0.0",
+                        "resolved": "{demo_v1_url}"
+                    }}
+                }}
+            }}"#
+        ))
+        .unwrap();
+        install(&store, &fuse, &v1_lock, &InstallOptions::default(), &ctx)
+            .await
+            .unwrap();
+        assert_eq!(
+            fuse.try_read(&cwd.join("node_modules/demo/index.js"))
+                .await
+                .unwrap()
+                .unwrap()
+                .as_ref(),
+            b"REGISTRY_DEMO_V1"
+        );
+
+        // Step 2: Switch to workspace packages/demo@2.0.0 (even with `.pack` suffix dir name!)
+        // and nested `.pack` dependency inside packages/demo/node_modules/helper.
+        let ws_dir = cwd.join("packages/demo.pack");
+        tokio_fs_ext::create_dir_all(&ws_dir).await.unwrap();
+        tokio_fs_ext::write(ws_dir.join("index.js"), b"WORKSPACE_DEMO_V2")
+            .await
+            .unwrap();
+        let v2_lock = PackageLock::from_json(&format!(
+            r#"{{
+                "name": "proj",
+                "version": "1.0.0",
+                "lockfileVersion": 3,
+                "requires": true,
+                "packages": {{
+                    "": {{ "name": "proj", "version": "1.0.0" }},
+                    "packages/demo.pack": {{ "version": "2.0.0" }},
+                    "node_modules/demo": {{
+                        "link": true,
+                        "resolved": "packages/demo.pack"
+                    }},
+                    "packages/demo.pack/node_modules/helper": {{
+                        "version": "2.0.0",
+                        "resolved": "{helper_v2_url}"
+                    }}
+                }}
+            }}"#
+        ))
+        .unwrap();
+        install(&store, &fuse, &v2_lock, &InstallOptions::default(), &ctx)
+            .await
+            .unwrap();
+
+        // Must immediately read workspace v2 instead of stale registry v1,
+        // and `.pack` dir name must NOT be misclassified as a pack archive.
+        assert_eq!(
+            fuse.try_read(&cwd.join("node_modules/demo/index.js"))
+                .await
+                .unwrap()
+                .unwrap()
+                .as_ref(),
+            b"WORKSPACE_DEMO_V2"
+        );
+        // Recursive FuseFs hop resolves nested `.pack` inside workspace target!
+        assert_eq!(
+            fuse.try_read(&cwd.join("node_modules/demo/node_modules/helper/index.js"))
+                .await
+                .unwrap()
+                .unwrap()
+                .as_ref(),
+            b"NESTED_HELPER_V2"
+        );
+        let dir_entries = fuse
+            .try_read_dir(&cwd.join("node_modules/demo/node_modules/helper"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            dir_entries.iter().all(|e| e
+                .path()
+                .starts_with(&cwd.join("node_modules/demo/node_modules/helper"))),
+            "recursive readdir must remap paths to caller virtual location"
+        );
+        assert!(
+            fuse.try_metadata(&cwd.join("node_modules/demo/node_modules/helper/index.js"))
+                .await
+                .unwrap()
+                .unwrap()
+                .is_file()
+        );
+
+        // Live edit inside workspace directory is visible immediately.
+        tokio_fs_ext::write(ws_dir.join("index.js"), b"WORKSPACE_DEMO_V2_EDITED")
+            .await
+            .unwrap();
+        assert_eq!(
+            fuse.try_read(&cwd.join("node_modules/demo/index.js"))
+                .await
+                .unwrap()
+                .unwrap()
+                .as_ref(),
+            b"WORKSPACE_DEMO_V2_EDITED"
+        );
+
+        // Fresh FuseFs instance (simulating another tab / clean read) reads `|dir` marker properly.
+        let fresh_fuse = FuseFs::new(100);
+        assert_eq!(
+            fresh_fuse
+                .try_read(&cwd.join("node_modules/demo/index.js"))
+                .await
+                .unwrap()
+                .unwrap()
+                .as_ref(),
+            b"WORKSPACE_DEMO_V2_EDITED"
+        );
+        fresh_fuse.clear();
+
+        // Missing workspace link target fails fast WITHOUT pruning existing dev deps.
+        let dev_url = "https://example.invalid/dev-keep/-/dev-keep-1.0.0.tgz";
+        seed_legacy("dev-keep", dev_url, b"DEV_KEEP").await;
+        let bad_ws_lock = PackageLock::from_json(&format!(
+            r#"{{
+                "name": "proj",
+                "version": "1.0.0",
+                "lockfileVersion": 3,
+                "requires": true,
+                "packages": {{
+                    "": {{ "name": "proj", "version": "1.0.0" }},
+                    "node_modules/dev-keep": {{ "version": "1.0.0", "dev": true, "resolved": "{dev_url}" }}
+                }}
+            }}"#
+        ))
+        .unwrap();
+        install(
+            &store,
+            &fuse,
+            &bad_ws_lock,
+            &InstallOptions::default(),
+            &ctx,
+        )
+        .await
+        .unwrap();
+        let bad_ws_omit = PackageLock::from_json(&format!(
+            r#"{{
+                "name": "proj",
+                "version": "1.0.0",
+                "lockfileVersion": 3,
+                "requires": true,
+                "packages": {{
+                    "": {{ "name": "proj", "version": "1.0.0" }},
+                    "node_modules/demo": {{ "link": true, "resolved": "packages/missing-dir" }},
+                    "node_modules/dev-keep": {{ "version": "1.0.0", "dev": true, "resolved": "{dev_url}" }}
+                }}
+            }}"#
+        ))
+        .unwrap();
+        assert!(
+            install(
+                &store,
+                &fuse,
+                &bad_ws_omit,
+                &InstallOptions {
+                    omit: vec![OmitType::Dev],
+                    ..InstallOptions::default()
+                },
+                &ctx
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            fuse.try_read(&cwd.join("node_modules/dev-keep/index.js"))
+                .await
+                .unwrap()
+                .is_some(),
+            "failed workspace target validation must happen before pruning"
+        );
+
+        fuse.clear();
+        let _ = tokio_fs_ext::remove_dir_all(base).await;
+    }
+
+    #[wasm_bindgen_test]
+    async fn test_cross_tab_omit_invalidates_memory_cache_and_propagates_lock_error() {
+        use crate::archive::{PackFile, gzip};
+        use crate::config::Config;
+        use crate::project::OpfsProject;
+        use wasm_bindgen::JsCast;
+        use wasm_bindgen_futures::JsFuture;
+        use web_sys::{
+            FileSystemDirectoryHandle, FileSystemFileHandle, FileSystemSyncAccessHandle,
+        };
+
+        let base = Path::new("/test_cross_tab_omit");
+        let _ = tokio_fs_ext::remove_dir_all(base).await;
+        let store_root = base.join("stores");
+        let cwd = base.join("proj");
+        let cfg = Config {
+            store_root: store_root.clone(),
+            download_retries: 1,
+            retry_base_delay_ms: 1,
+            ..Config::default()
+        };
+
+        let proj_a = OpfsProject::new(cfg.clone());
+        let proj_b = OpfsProject::new(cfg);
+        let prev_a = proj_a.cwd();
+        let prev_b = proj_b.cwd();
+        proj_a.set_cwd(&cwd);
+        proj_b.set_cwd(&cwd);
+
+        let dev_a_url = "https://example.invalid/dev-a/-/dev-a-1.0.0.tgz";
+        let dev_b_url = "https://example.invalid/dev-b/-/dev-b-1.0.0.tgz";
+        let seed_store = Store::new(&Config {
+            store_root: store_root.clone(),
+            ..Config::default()
+        });
+        for (name, url, body) in [
+            ("dev-a", dev_a_url, b"DEV_A" as &[u8]),
+            ("dev-b", dev_b_url, b"DEV_B" as &[u8]),
+        ] {
+            let tgz = gzip(&[PackFile::new("package/index.js", body.to_vec())]).unwrap();
+            let path = seed_store.tgz_path(name, url);
+            tokio_fs_ext::create_dir_all(path.parent().unwrap())
+                .await
+                .unwrap();
+            tokio_fs_ext::write(&path, &tgz).await.unwrap();
+        }
+
+        let lock = PackageLock::from_json(&format!(
+            r#"{{
+                "name": "proj",
+                "version": "1.0.0",
+                "lockfileVersion": 3,
+                "requires": true,
+                "packages": {{
+                    "": {{ "name": "proj", "version": "1.0.0" }},
+                    "node_modules/dev-a": {{ "version": "1.0.0", "dev": true, "resolved": "{dev_a_url}" }},
+                    "node_modules/dev-b": {{ "version": "1.0.0", "dev": true, "resolved": "{dev_b_url}" }}
+                }}
+            }}"#
+        ))
+        .unwrap();
+
+        // Full install on A, warm read caches on both A and B.
+        proj_a
+            .install(&lock, &InstallOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            proj_a
+                .read("node_modules/dev-a/index.js")
+                .await
+                .unwrap()
+                .as_ref(),
+            b"DEV_A"
+        );
+        assert_eq!(
+            proj_b
+                .read("node_modules/dev-a/index.js")
+                .await
+                .unwrap()
+                .as_ref(),
+            b"DEV_A"
+        );
+        assert_eq!(
+            proj_b
+                .read("node_modules/dev-b/index.js")
+                .await
+                .unwrap()
+                .as_ref(),
+            b"DEV_B"
+        );
+
+        // Lock dev-a/fuse.link with SyncAccessHandle -> omit must fail AND still remove dev-b,
+        // while keeping cache coherence (dev-b unreadable, dev-a readable after re-probe).
+        let dev_a_dir: FileSystemDirectoryHandle =
+            pack::opfs_io::open_dir_handle(&cwd.join("node_modules/dev-a"), false, false)
+                .await
+                .unwrap();
+        let dev_a_file: FileSystemFileHandle =
+            JsFuture::from(dev_a_dir.get_file_handle("fuse.link"))
+                .await
+                .unwrap()
+                .unchecked_into();
+        let sync_handle: FileSystemSyncAccessHandle =
+            JsFuture::from(dev_a_file.create_sync_access_handle())
+                .await
+                .unwrap()
+                .unchecked_into();
+
+        let lock_err = proj_a
+            .install(
+                &lock,
+                &InstallOptions {
+                    omit: vec![OmitType::Dev],
+                    ..InstallOptions::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(lock_err, OpfsError::Io(_)),
+            "expected Io error when fuse.link is locked, got: {lock_err}"
+        );
+        assert!(
+            proj_a.read("node_modules/dev-b/index.js").await.is_err(),
+            "partial omit must still invalidate removed dev-b"
+        );
+        assert_eq!(
+            proj_a
+                .read("node_modules/dev-a/index.js")
+                .await
+                .unwrap()
+                .as_ref(),
+            b"DEV_A",
+            "locked dev-a must remain readable after cache eviction"
+        );
+
+        sync_handle.close();
+
+        // Retry omit on A now succeeds and removes dev-a.
+        proj_a
+            .install(
+                &lock,
+                &InstallOptions {
+                    omit: vec![OmitType::Dev],
+                    ..InstallOptions::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(proj_a.read("node_modules/dev-a/index.js").await.is_err());
+
+        // B simulates another tab whose memory cache is still warm even though node_modules
+        // on disk is now completely removed (is_cold_root_nm == true).
+        let omit_err_check = proj_b
+            .install(
+                &lock,
+                &InstallOptions {
+                    omit: vec![OmitType::Dev],
+                    ..InstallOptions::default()
+                },
+            )
+            .await;
+        assert!(omit_err_check.is_ok());
+        assert_eq!(
+            proj_b
+                .read("node_modules/dev-a/index.js")
+                .await
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::NotFound,
+            "second tab omit with cold node_modules must still invalidate warm memory cache"
+        );
+        assert_eq!(
+            proj_b
+                .read("node_modules/dev-b/index.js")
+                .await
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::NotFound
+        );
+
+        proj_a.set_cwd(&prev_a);
+        proj_b.set_cwd(&prev_b);
         let _ = tokio_fs_ext::remove_dir_all(base).await;
     }
 }

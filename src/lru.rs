@@ -37,6 +37,20 @@ impl<K: Eq + Hash, V> CountLru<K, V> {
         self.map.get(key)
     }
 
+    /// Look up `key` mutably and promote it to most-recently-used.
+    pub(crate) fn get_mut<Q>(&mut self, key: &Q) -> Option<&mut V>
+    where
+        K: Borrow<Q>,
+        Q: Eq + Hash + ?Sized,
+    {
+        self.map.to_back(key)?;
+        self.map.get_mut(key)
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+
     /// Insert or overwrite `key`, promoting it to MRU and evicting LRU if over capacity.
     pub(crate) fn insert(&mut self, key: K, value: V) {
         if self.map.contains_key(&key) {
