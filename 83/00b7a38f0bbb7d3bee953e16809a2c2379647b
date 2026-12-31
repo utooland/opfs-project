@@ -1,0 +1,33 @@
+src/fuse_fs.rs
+  s_f13743a9080945::t_778c4539fbb727 704-708,711,721,728,743-747,752-756,857-877,898-899,904,913,1278-1333,1336-1338,1350-1351,1356-1361
+  s_f13743a9080945::t_e88e9ecd017e81 1334-1335,1339-1349,1352-1355
+  s_3affaceaacada6::t_26455630149fa6 1362
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.3",
+  "base_commit_sha": "8300b7a38f0bbb7d3bee953e16809a2c2379647b",
+  "prompts": {},
+  "sessions": {
+    "s_3affaceaacada6": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "0a4347db-33bb-432c-8557-8ea60a72d042",
+        "model": "gemini-helium-high"
+      },
+      "human_author": "bshy522 <bshy522@gmail.com>"
+    },
+    "s_f13743a9080945": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "27b33001-d96c-48b9-b6dc-6984cedfc646",
+        "model": "gemini-4-neon-high"
+      },
+      "human_author": "bshy522 <bshy522@gmail.com>"
+    }
+  },
+  "trace_turns": {
+    "t_778c4539fbb727": 5,
+    "t_e88e9ecd017e81": 5
+  }
+}
