@@ -1,0 +1,52 @@
+README.md
+  s_d216d76f69c217::t_03a881e7c150d0 60-62,70-93
+tests/install_consistency.rs
+  s_d216d76f69c217::t_1fc5759e60730a 471-1016,1018-1023
+  s_d216d76f69c217::t_ea831beee07297 1017
+src/fuse_fs.rs
+  s_d216d76f69c217::t_373120cb101eb0 38-52,326-327,330,369-372,376,388,403,411-412,414-417,432,525-526,562-565,604-651,752,847,997,1054-1057,1857-1890
+src/lru.rs
+  s_6b917a29e6694c::t_feaf1bc38d264c 136-147
+src/mounts.rs
+  s_d216d76f69c217::t_ca25b0e23030f1 1-343
+src/pack/cache.rs
+  s_d216d76f69c217::t_4462484dd34843 226-246
+src/pack/opfs_io.rs
+  s_d216d76f69c217::t_40439509f7e844 315-336
+src/package_manager.rs
+  s_d216d76f69c217::t_a338f3fae6530c 7,18-19,361-408,411-413,415-422,428-434,454-462,464-465,470,476,490,492,501,509,519-531,578,605-608,648-649,676-677,681-682,685-690,692,694-697,700-707,710,712-720,726,729-731,733-734
+src/project.rs
+  s_6b917a29e6694c::t_dac238c5cc28ae 160
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.3",
+  "base_commit_sha": "b53d2eb4286d1ada3f25bb3405e1eddd80305b1f",
+  "prompts": {},
+  "sessions": {
+    "s_6b917a29e6694c": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2ca66-38f5-7b23-97f6-0748d2470a14",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "zoomdong <32598811+fireairforce@users.noreply.github.com>"
+    },
+    "s_d216d76f69c217": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2ca23-b3d2-78f3-b238-8701ac619579",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "zoomdong <32598811+fireairforce@users.noreply.github.com>"
+    }
+  },
+  "trace_turns": {
+    "t_03a881e7c150d0": 14,
+    "t_1fc5759e60730a": 14,
+    "t_373120cb101eb0": 14,
+    "t_71bd32c521967f": 14,
+    "t_7a6be24340f9c2": 14,
+    "t_904311a08d5af1": 14
+  }
+}
