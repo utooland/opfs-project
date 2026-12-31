@@ -723,22 +723,50 @@ async fn cleanup_legacy_store_artifacts(legacy_tgz: &Path) {
 
 async fn try_migrate_legacy_tgz(
     store: &Store,
+    fuse: &FuseFs,
     extract_sem: &Semaphore,
     byte_budget: &ByteBudgetSemaphore,
     group: &PackageGroup,
     expected_fp: &str,
     has_hash: bool,
-    ref_path: &Path,
-) -> Option<PathBuf> {
-    let legacy_tgz = store.tgz_path(&group.name, &group.tgz_url);
-    let bytes = tokio_fs_ext::read(&legacy_tgz).await.ok()?;
-    if bytes.is_empty() {
-        let _ = tokio_fs_ext::remove_file(&legacy_tgz).await;
-        return None;
+) -> Result<Option<PathBuf>, OpfsError> {
+    // Legacy `.tgz` files are keyed only by `(name, filename)` without registry origin.
+    // Never bind an unverified legacy archive to a new registry's `.pack.ref`.
+    if !has_hash {
+        return Ok(None);
     }
 
-    if archive::verify_integrity(&bytes, group.integrity.as_deref(), group.shasum.as_deref())
-        .is_failed()
+    let legacy_tgz = store.tgz_path(&group.name, &group.tgz_url);
+    let meta = match tokio_fs_ext::metadata(&legacy_tgz).await {
+        Ok(m) => m,
+        Err(_) => return Ok(None),
+    };
+    if !meta.is_file() {
+        return Ok(None);
+    }
+    let expected_len = usize::try_from(meta.len()).unwrap_or(usize::MAX);
+    if expected_len == 0 {
+        let _ = tokio_fs_ext::remove_file(&legacy_tgz).await;
+        return Ok(None);
+    }
+
+    let reserved_budget = expected_len.saturating_add(pack::adaptive_staging_bytes(expected_len));
+    let mut mem_permit = byte_budget.acquire(reserved_budget).await;
+
+    let bytes = match tokio_fs_ext::read(&legacy_tgz).await {
+        Ok(b) => b,
+        Err(_) => return Ok(None),
+    };
+    if bytes.is_empty() {
+        let _ = tokio_fs_ext::remove_file(&legacy_tgz).await;
+        return Ok(None);
+    }
+
+    let bytes_len = bytes.len();
+    mem_permit.adjust_bytes(bytes_len.saturating_add(pack::adaptive_staging_bytes(bytes_len)));
+
+    if !archive::verify_integrity(&bytes, group.integrity.as_deref(), group.shasum.as_deref())
+        .is_verified()
     {
         tracing::warn!(
             "{}@{}: legacy tgz failed integrity during .pack migration, removing",
@@ -746,25 +774,16 @@ async fn try_migrate_legacy_tgz(
             group.version
         );
         let _ = tokio_fs_ext::remove_file(&legacy_tgz).await;
-        return None;
+        return Ok(None);
     }
 
-    let bytes_len = bytes.len();
-    let actual_budget = bytes_len.saturating_add(pack::adaptive_staging_bytes(bytes_len));
-    let mem_permit = byte_budget.acquire(actual_budget).await;
-
-    let hash_source = if has_hash {
-        archive::sig_md5(expected_fp.as_bytes())
-    } else {
-        archive::sig_md5(&bytes)
-    };
+    let hash_source = archive::sig_md5(expected_fp.as_bytes());
     let pack_path = pack::pack_path_for_hash(
         store.root(),
         &group.name,
         &group.tgz_url,
         &hash_source[..16],
-    )
-    .ok()?;
+    )?;
 
     let write_res = {
         let _ex = extract_sem
@@ -779,23 +798,26 @@ async fn try_migrate_legacy_tgz(
 
     match write_res {
         Ok(()) => {
-            if !has_hash {
-                if let Some(parent) = ref_path.parent() {
-                    let _ = tokio_fs_ext::create_dir_all(parent).await;
-                }
-                let _ = tokio_fs_ext::write(ref_path, format!("{}\n", pack_path.display())).await;
-            }
+            fuse.evict_pack(&pack_path);
             cleanup_legacy_store_artifacts(&legacy_tgz).await;
-            Some(pack_path)
+            Ok(Some(pack_path))
         }
-        Err(err) => {
+        Err(PackWriteError::Io(source)) => {
+            tracing::warn!(
+                "{}@{}: transient I/O error during legacy .tgz migration ({source}), preserving legacy .tgz",
+                group.name,
+                group.version
+            );
+            Err(OpfsError::Io(source))
+        }
+        Err(err @ (PackWriteError::InvalidArchive(_) | PackWriteError::RejectedArchive(_))) => {
             tracing::warn!(
                 "{}@{}: legacy tgz failed .pack conversion ({err:?}), removing and falling back to download",
                 group.name,
                 group.version
             );
             let _ = tokio_fs_ext::remove_file(&legacy_tgz).await;
-            None
+            Ok(None)
         }
     }
 }
@@ -836,14 +858,14 @@ async fn install_package_group_to_pack(
     } else if !is_cold_store {
         try_migrate_legacy_tgz(
             store,
+            fuse,
             extract_sem,
             byte_budget,
             &group,
             &expected_fp,
             has_hash,
-            &ref_path,
         )
-        .await
+        .await?
     } else {
         None
     };
@@ -1055,7 +1077,14 @@ mod tests {
     wasm_bindgen_test::wasm_bindgen_test_configure!(run_in_dedicated_worker);
 
     use super::*;
+    use sha1::{Digest, Sha1};
     use wasm_bindgen_test::*;
+
+    fn sha1_hex(bytes: &[u8]) -> String {
+        let mut hasher = Sha1::new();
+        hasher.update(bytes);
+        format!("{:x}", hasher.finalize())
+    }
 
     #[wasm_bindgen_test]
     async fn test_byte_budget_adjust_cancel_and_no_leak() {
@@ -1259,6 +1288,7 @@ mod tests {
             PackFile::new("package/index.js", b"MIGRATED_FROM_TGZ".to_vec()),
         ])
         .unwrap();
+        let tgz_sha1 = sha1_hex(&tgz);
         tokio_fs_ext::create_dir_all(&legacy_dir).await.unwrap();
         tokio_fs_ext::write(&legacy_tgz, &tgz).await.unwrap();
         tokio_fs_ext::write(&legacy_dir.join("index.js"), b"OLD_EXTRACTED")
@@ -1276,7 +1306,8 @@ mod tests {
                     "": {{ "name": "proj", "version": "1.0.0" }},
                     "node_modules/pkg-legacy": {{
                         "version": "1.0.0",
-                        "resolved": "{tgz_url}"
+                        "resolved": "{tgz_url}",
+                        "shasum": "{tgz_sha1}"
                     }}
                 }}
             }}"#
@@ -1390,6 +1421,7 @@ mod tests {
         let dev_tgz_url = "https://example.invalid/dev-only/-/dev-only-1.0.0.tgz";
         let dev_legacy_tgz = store.tgz_path("@s/dev-only", dev_tgz_url);
         let dev_bytes = gzip(&[PackFile::new("package/index.js", b"DEV_ONLY".to_vec())]).unwrap();
+        let dev_sha1 = sha1_hex(&dev_bytes);
         tokio_fs_ext::create_dir_all(dev_legacy_tgz.parent().unwrap())
             .await
             .unwrap();
@@ -1414,12 +1446,14 @@ mod tests {
                     "node_modules/@s/dev-only": {{
                         "version": "1.0.0",
                         "dev": true,
-                        "resolved": "{dev_tgz_url}"
+                        "resolved": "{dev_tgz_url}",
+                        "shasum": "{dev_sha1}"
                     }},
                     "node_modules/@s/dev-only/node_modules/nested-dev": {{
                         "version": "1.0.0",
                         "dev": true,
-                        "resolved": "{dev_tgz_url}"
+                        "resolved": "{dev_tgz_url}",
+                        "shasum": "{dev_sha1}"
                     }}
                 }}
             }}"#
@@ -1491,12 +1525,12 @@ mod tests {
 
         let tgz_url = "http://127.0.0.1:1/pkg-bad/-/pkg-bad-1.0.0.tgz";
         let legacy_tgz = store.tgz_path("pkg-bad", tgz_url);
+        let bad_payload = b"not-a-valid-gzip-payload-33-bytes";
+        let bad_sha1 = sha1_hex(bad_payload);
         tokio_fs_ext::create_dir_all(legacy_tgz.parent().unwrap())
             .await
             .unwrap();
-        tokio_fs_ext::write(&legacy_tgz, b"not-a-valid-gzip-payload-33-bytes")
-            .await
-            .unwrap();
+        tokio_fs_ext::write(&legacy_tgz, bad_payload).await.unwrap();
 
         let lock = PackageLock::from_json(&format!(
             r#"{{
@@ -1508,7 +1542,8 @@ mod tests {
                     "": {{ "name": "proj", "version": "1.0.0" }},
                     "node_modules/pkg-bad": {{
                         "version": "1.0.0",
-                        "resolved": "{tgz_url}"
+                        "resolved": "{tgz_url}",
+                        "shasum": "{bad_sha1}"
                     }}
                 }}
             }}"#
@@ -1648,13 +1683,15 @@ mod tests {
         });
         let fuse = FuseFs::new(100);
 
-        let seed_legacy = async |name: &str, url: &str, content: &[u8]| {
+        let seed_legacy = async |name: &str, url: &str, content: &[u8]| -> String {
             let tgz = gzip(&[PackFile::new("package/index.js", content.to_vec())]).unwrap();
+            let sha = sha1_hex(&tgz);
             let path = store.tgz_path(name, url);
             tokio_fs_ext::create_dir_all(path.parent().unwrap())
                 .await
                 .unwrap();
             tokio_fs_ext::write(&path, &tgz).await.unwrap();
+            sha
         };
 
         let prod_parent_url = "https://example.invalid/prod-parent/-/prod-parent-1.0.0.tgz";
@@ -1663,11 +1700,11 @@ mod tests {
         let prod_child_url = "https://example.invalid/prod-child/-/prod-child-1.0.0.tgz";
         let dev_extra_url = "https://example.invalid/dev-with-extra/-/dev-with-extra-1.0.0.tgz";
 
-        seed_legacy("prod-parent", prod_parent_url, b"PROD_PARENT").await;
-        seed_legacy("dev-child", dev_child_url, b"DEV_CHILD").await;
-        seed_legacy("dev-parent", dev_parent_url, b"DEV_PARENT").await;
-        seed_legacy("prod-child", prod_child_url, b"PROD_CHILD").await;
-        seed_legacy("dev-with-extra", dev_extra_url, b"DEV_EXTRA").await;
+        let prod_parent_sha = seed_legacy("prod-parent", prod_parent_url, b"PROD_PARENT").await;
+        let dev_child_sha = seed_legacy("dev-child", dev_child_url, b"DEV_CHILD").await;
+        let dev_parent_sha = seed_legacy("dev-parent", dev_parent_url, b"DEV_PARENT").await;
+        let prod_child_sha = seed_legacy("prod-child", prod_child_url, b"PROD_CHILD").await;
+        let dev_extra_sha = seed_legacy("dev-with-extra", dev_extra_url, b"DEV_EXTRA").await;
 
         let lock = PackageLock::from_json(&format!(
             r#"{{
@@ -1679,26 +1716,31 @@ mod tests {
                     "": {{ "name": "proj", "version": "1.0.0" }},
                     "node_modules/prod-parent": {{
                         "version": "1.0.0",
-                        "resolved": "{prod_parent_url}"
+                        "resolved": "{prod_parent_url}",
+                        "shasum": "{prod_parent_sha}"
                     }},
                     "node_modules/prod-parent/node_modules/dev-child": {{
                         "version": "1.0.0",
                         "dev": true,
-                        "resolved": "{dev_child_url}"
+                        "resolved": "{dev_child_url}",
+                        "shasum": "{dev_child_sha}"
                     }},
                     "node_modules/dev-parent": {{
                         "version": "1.0.0",
                         "dev": true,
-                        "resolved": "{dev_parent_url}"
+                        "resolved": "{dev_parent_url}",
+                        "shasum": "{dev_parent_sha}"
                     }},
                     "node_modules/dev-parent/node_modules/prod-child": {{
                         "version": "1.0.0",
-                        "resolved": "{prod_child_url}"
+                        "resolved": "{prod_child_url}",
+                        "shasum": "{prod_child_sha}"
                     }},
                     "node_modules/dev-with-extra": {{
                         "version": "1.0.0",
                         "dev": true,
-                        "resolved": "{dev_extra_url}"
+                        "resolved": "{dev_extra_url}",
+                        "shasum": "{dev_extra_sha}"
                     }}
                 }}
             }}"#
@@ -1829,18 +1871,20 @@ mod tests {
         let helper_v1_url = "https://example.invalid/helper/-/helper-1.0.0.tgz";
         let helper_v2_url = "https://example.invalid/helper/-/helper-2.0.0.tgz";
         let scoped_v1_url = "https://example.invalid/util/-/util-1.0.0.tgz";
-        let seed_legacy = async |name: &str, url: &str, content: &[u8]| {
+        let seed_legacy = async |name: &str, url: &str, content: &[u8]| -> String {
             let tgz = gzip(&[PackFile::new("package/index.js", content.to_vec())]).unwrap();
+            let sha = sha1_hex(&tgz);
             let path = store.tgz_path(name, url);
             tokio_fs_ext::create_dir_all(path.parent().unwrap())
                 .await
                 .unwrap();
             tokio_fs_ext::write(&path, &tgz).await.unwrap();
+            sha
         };
-        seed_legacy("demo", demo_v1_url, b"REGISTRY_DEMO_V1").await;
-        seed_legacy("helper", helper_v1_url, b"NESTED_HELPER_V1").await;
-        seed_legacy("helper", helper_v2_url, b"NESTED_HELPER_V2").await;
-        seed_legacy("@s/util", scoped_v1_url, b"SCOPED_UTIL_V1").await;
+        let demo_v1_sha = seed_legacy("demo", demo_v1_url, b"REGISTRY_DEMO_V1").await;
+        let helper_v1_sha = seed_legacy("helper", helper_v1_url, b"NESTED_HELPER_V1").await;
+        let helper_v2_sha = seed_legacy("helper", helper_v2_url, b"NESTED_HELPER_V2").await;
+        let scoped_v1_sha = seed_legacy("@s/util", scoped_v1_url, b"SCOPED_UTIL_V1").await;
 
         let ctx = InstallContext {
             cwd: cwd.clone(),
@@ -1861,15 +1905,18 @@ mod tests {
                     "": {{ "name": "proj", "version": "1.0.0" }},
                     "node_modules/demo": {{
                         "version": "1.0.0",
-                        "resolved": "{demo_v1_url}"
+                        "resolved": "{demo_v1_url}",
+                        "shasum": "{demo_v1_sha}"
                     }},
                     "node_modules/demo/node_modules/helper": {{
                         "version": "1.0.0",
-                        "resolved": "{helper_v1_url}"
+                        "resolved": "{helper_v1_url}",
+                        "shasum": "{helper_v1_sha}"
                     }},
                     "node_modules/demo/node_modules/@s/util": {{
                         "version": "1.0.0",
-                        "resolved": "{scoped_v1_url}"
+                        "resolved": "{scoped_v1_url}",
+                        "shasum": "{scoped_v1_sha}"
                     }}
                 }}
             }}"#
@@ -1930,7 +1977,8 @@ mod tests {
                     }},
                     "packages/demo.pack/node_modules/helper": {{
                         "version": "2.0.0",
-                        "resolved": "{helper_v2_url}"
+                        "resolved": "{helper_v2_url}",
+                        "shasum": "{helper_v2_sha}"
                     }}
                 }}
             }}"#
@@ -2026,7 +2074,7 @@ mod tests {
 
         // Missing workspace link target fails fast WITHOUT pruning existing dev deps.
         let dev_url = "https://example.invalid/dev-keep/-/dev-keep-1.0.0.tgz";
-        seed_legacy("dev-keep", dev_url, b"DEV_KEEP").await;
+        let dev_sha = seed_legacy("dev-keep", dev_url, b"DEV_KEEP").await;
         let bad_ws_lock = PackageLock::from_json(&format!(
             r#"{{
                 "name": "proj",
@@ -2035,7 +2083,7 @@ mod tests {
                 "requires": true,
                 "packages": {{
                     "": {{ "name": "proj", "version": "1.0.0" }},
-                    "node_modules/dev-keep": {{ "version": "1.0.0", "dev": true, "resolved": "{dev_url}" }}
+                    "node_modules/dev-keep": {{ "version": "1.0.0", "dev": true, "resolved": "{dev_url}", "shasum": "{dev_sha}" }}
                 }}
             }}"#
         ))
@@ -2058,7 +2106,7 @@ mod tests {
                 "packages": {{
                     "": {{ "name": "proj", "version": "1.0.0" }},
                     "node_modules/demo": {{ "link": true, "resolved": "packages/missing-dir" }},
-                    "node_modules/dev-keep": {{ "version": "1.0.0", "dev": true, "resolved": "{dev_url}" }}
+                    "node_modules/dev-keep": {{ "version": "1.0.0", "dev": true, "resolved": "{dev_url}", "shasum": "{dev_sha}" }}
                 }}
             }}"#
         ))
@@ -2124,17 +2172,20 @@ mod tests {
             store_root: store_root.clone(),
             ..Config::default()
         });
+        let mut shas = Vec::new();
         for (name, url, body) in [
             ("dev-a", dev_a_url, b"DEV_A" as &[u8]),
             ("dev-b", dev_b_url, b"DEV_B" as &[u8]),
         ] {
             let tgz = gzip(&[PackFile::new("package/index.js", body.to_vec())]).unwrap();
+            shas.push(sha1_hex(&tgz));
             let path = seed_store.tgz_path(name, url);
             tokio_fs_ext::create_dir_all(path.parent().unwrap())
                 .await
                 .unwrap();
             tokio_fs_ext::write(&path, &tgz).await.unwrap();
         }
+        let (dev_a_sha, dev_b_sha) = (&shas[0], &shas[1]);
 
         let lock = PackageLock::from_json(&format!(
             r#"{{
@@ -2144,8 +2195,8 @@ mod tests {
                 "requires": true,
                 "packages": {{
                     "": {{ "name": "proj", "version": "1.0.0" }},
-                    "node_modules/dev-a": {{ "version": "1.0.0", "dev": true, "resolved": "{dev_a_url}" }},
-                    "node_modules/dev-b": {{ "version": "1.0.0", "dev": true, "resolved": "{dev_b_url}" }}
+                    "node_modules/dev-a": {{ "version": "1.0.0", "dev": true, "resolved": "{dev_a_url}", "shasum": "{dev_a_sha}" }},
+                    "node_modules/dev-b": {{ "version": "1.0.0", "dev": true, "resolved": "{dev_b_url}", "shasum": "{dev_b_sha}" }}
                 }}
             }}"#
         ))
@@ -2273,6 +2324,149 @@ mod tests {
 
         proj_a.set_cwd(&prev_a);
         proj_b.set_cwd(&prev_b);
+        let _ = tokio_fs_ext::remove_dir_all(base).await;
+    }
+
+    #[wasm_bindgen_test]
+    async fn test_legacy_tgz_migration_requires_hash_and_preserves_tgz_on_io_error() {
+        use crate::archive::{PackFile, gzip};
+        use crate::config::Config;
+
+        let base = Path::new("/test_legacy_migration_hardening");
+        let _ = tokio_fs_ext::remove_dir_all(base).await;
+        let store_root = base.join("stores");
+        let cwd = base.join("proj");
+        let store = Store::new(&Config {
+            store_root: store_root.clone(),
+            download_retries: 1,
+            retry_base_delay_ms: 1,
+            ..Config::default()
+        });
+        let fuse = FuseFs::new(100);
+        let ctx = InstallContext {
+            cwd: cwd.clone(),
+            max_concurrent_downloads: 1,
+            max_concurrent_extracts: 1,
+            max_in_flight_bytes: DEFAULT_MAX_IN_FLIGHT_BYTES,
+        };
+
+        let tgz = gzip(&[PackFile::new("package/index.js", b"FROM_REG_A".to_vec())]).unwrap();
+        let tgz_sha1 = sha1_hex(&tgz);
+        let url_a = "http://127.0.0.1:1/reg-a/demo/-/demo-1.0.0.tgz";
+        let url_b = "http://127.0.0.1:1/reg-b/demo/-/demo-1.0.0.tgz";
+        let legacy_tgz = store.tgz_path("demo", url_a);
+        assert_eq!(legacy_tgz, store.tgz_path("demo", url_b));
+
+        tokio_fs_ext::create_dir_all(legacy_tgz.parent().unwrap())
+            .await
+            .unwrap();
+        tokio_fs_ext::write(&legacy_tgz, &tgz).await.unwrap();
+
+        // 1. Without integrity/shasum, legacy .tgz from registry A must NOT be bound to registry B.
+        let no_hash_lock = PackageLock::from_json(&format!(
+            r#"{{
+                "name": "proj",
+                "version": "1.0.0",
+                "lockfileVersion": 3,
+                "requires": true,
+                "packages": {{
+                    "": {{ "name": "proj", "version": "1.0.0" }},
+                    "node_modules/demo": {{
+                        "version": "1.0.0",
+                        "resolved": "{url_b}"
+                    }}
+                }}
+            }}"#
+        ))
+        .unwrap();
+        let err = install(
+            &store,
+            &fuse,
+            &no_hash_lock,
+            &InstallOptions::default(),
+            &ctx,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, OpfsError::Network(_)),
+            "unverified legacy .tgz must fall back to network instead of cross-registry reuse, got: {err}"
+        );
+        assert!(
+            store.is_cached("demo", url_a).await,
+            "legacy .tgz must stay intact when skipped due to missing hash"
+        );
+        let ref_b = pack::pack_ref_path(&store_root, "demo", url_b).unwrap();
+        assert!(
+            tokio_fs_ext::metadata(&ref_b).await.is_err(),
+            "registry B must not receive a .pack.ref bound to registry A's unverified archive"
+        );
+
+        // 2. With a valid hash, a transient OPFS I/O error during pack write must propagate
+        //    OpfsError::Io and preserve legacy .tgz (not delete it or fall back to download).
+        let expected_fp = archive::integrity_fingerprint(None, Some(&tgz_sha1));
+        let hash = archive::sig_md5(expected_fp.as_bytes());
+        let target_pack =
+            pack::pack_path_for_hash(&store_root, "demo", url_a, &hash[..16]).unwrap();
+        tokio_fs_ext::create_dir_all(&target_pack).await.unwrap();
+
+        let verified_lock = PackageLock::from_json(&format!(
+            r#"{{
+                "name": "proj",
+                "version": "1.0.0",
+                "lockfileVersion": 3,
+                "requires": true,
+                "packages": {{
+                    "": {{ "name": "proj", "version": "1.0.0" }},
+                    "node_modules/demo": {{
+                        "version": "1.0.0",
+                        "resolved": "{url_a}",
+                        "shasum": "{tgz_sha1}"
+                    }}
+                }}
+            }}"#
+        ))
+        .unwrap();
+        let io_err = install(
+            &store,
+            &fuse,
+            &verified_lock,
+            &InstallOptions::default(),
+            &ctx,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(io_err, OpfsError::Io(_)),
+            "transient pack write I/O error must propagate without falling back to network, got: {io_err}"
+        );
+        assert!(
+            store.is_cached("demo", url_a).await,
+            "legacy .tgz must be preserved on transient PackWriteError::Io"
+        );
+
+        // 3. Removing the obstruction lets offline migration succeed immediately and clean up .tgz.
+        tokio_fs_ext::remove_dir_all(&target_pack).await.unwrap();
+        install(
+            &store,
+            &fuse,
+            &verified_lock,
+            &InstallOptions::default(),
+            &ctx,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            fuse.try_read(&cwd.join("node_modules/demo/index.js"))
+                .await
+                .unwrap()
+                .unwrap()
+                .as_ref(),
+            b"FROM_REG_A"
+        );
+        assert!(!store.is_cached("demo", url_a).await);
+
+        fuse.clear();
         let _ = tokio_fs_ext::remove_dir_all(base).await;
     }
 }
