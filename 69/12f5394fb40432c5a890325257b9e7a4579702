@@ -1,0 +1,29 @@
+src/fuse_fs.rs
+  s_d216d76f69c217::t_a492723301f9de 1255-1258
+  s_d216d76f69c217::t_7c40aa87081f63 175-179,1472-1474
+  s_d216d76f69c217::t_20e67b9aa47a55 15,30-34,147,161,165-174,180-190,320,384,722,731,920,965,972-973,986-987,989,1446,1470-1471,1475-1484
+  s_d216d76f69c217::t_7ec79dcad7306d 76-79,81-83,114,1251-1254
+  s_d216d76f69c217::t_5b4c4affbf2136 1485
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.3",
+  "base_commit_sha": "6912f5394fb40432c5a890325257b9e7a4579702",
+  "prompts": {},
+  "sessions": {
+    "s_d216d76f69c217": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2ca23-b3d2-78f3-b238-8701ac619579",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "zoomdong <32598811+fireairforce@users.noreply.github.com>"
+    }
+  },
+  "trace_turns": {
+    "t_20e67b9aa47a55": 7,
+    "t_7c40aa87081f63": 7,
+    "t_7ec79dcad7306d": 7,
+    "t_a492723301f9de": 7
+  }
+}
