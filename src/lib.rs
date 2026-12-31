@@ -45,7 +45,7 @@ pub use fuse_fs::MutationKind;
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
 pub use package_manager::{InstallOptions, OmitType};
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
-pub use project::OpfsProject;
+pub use project::{OpfsProject, ProjectDirEntry};
 
 // ── test utilities ───────────────────────────────────────────────────────
 

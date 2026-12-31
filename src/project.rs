@@ -14,6 +14,39 @@ use crate::package_manager::{self, InstallContext, InstallOptions};
 use crate::path_util::{absolutize, lexical_normalize};
 use crate::store::Store;
 
+/// A directory entry that resolves metadata through its originating project.
+///
+/// The entry keeps its virtual path. Metadata is fetched on demand, so listing
+/// a directory does not require opening every file.
+pub struct ProjectDirEntry<'a> {
+    project: &'a OpfsProject,
+    entry: DirEntry,
+}
+
+impl ProjectDirEntry<'_> {
+    pub fn path(&self) -> PathBuf {
+        self.entry.path()
+    }
+
+    pub fn file_name(&self) -> std::ffi::OsString {
+        self.entry.file_name()
+    }
+
+    pub fn file_type(&self) -> Result<tokio_fs_ext::FileType> {
+        self.entry.file_type()
+    }
+
+    pub async fn metadata(&self) -> Result<tokio_fs_ext::Metadata> {
+        self.project.metadata(self.path()).await
+    }
+}
+
+impl std::fmt::Debug for ProjectDirEntry<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(&self.entry, f)
+    }
+}
+
 /// The main API entry point for opfs-project.
 ///
 /// Owns all state: caches, config, store, and the current working directory.
@@ -242,6 +275,10 @@ impl OpfsProject {
     }
 
     /// Read directory contents, transparently merging fuse-link entries.
+    ///
+    /// Returns raw `tokio_fs_ext` entries for compatibility. Their own `metadata()`
+    /// looks up physical paths. Use `project.metadata(entry.path())` or
+    /// [`Self::read_dir_with_metadata`] for virtual files.
     pub async fn read_dir(&self, path: impl AsRef<Path>) -> Result<Vec<DirEntry>> {
         let prepared = self.prepare_path(path.as_ref());
 
@@ -257,6 +294,22 @@ impl OpfsProject {
             )),
             FuseOutcome::NotManaged => tokio_fs_ext::read_dir(&prepared).await?.collect(),
         }
+    }
+
+    /// List entries whose `metadata().await` follows pack and workspace links.
+    pub async fn read_dir_with_metadata(
+        &self,
+        path: impl AsRef<Path>,
+    ) -> Result<Vec<ProjectDirEntry<'_>>> {
+        Ok(self
+            .read_dir(path)
+            .await?
+            .into_iter()
+            .map(|entry| ProjectDirEntry {
+                project: self,
+                entry,
+            })
+            .collect())
     }
 
     /// Get file/directory metadata, transparently resolving fuse links.
@@ -413,6 +466,14 @@ mod tests {
         assert!(file_meta.is_file());
         assert_eq!(file_meta.len(), b"export const v = 1;".len() as u64);
         assert!(project.metadata(&dir_in_pack).await.unwrap().is_dir());
+        let entries = project.read_dir_with_metadata(&dir_in_pack).await.unwrap();
+        let entry = entries
+            .iter()
+            .find(|e| e.file_name() == "index.js")
+            .unwrap();
+        assert_eq!(entry.path(), file_in_pack);
+        assert!(entry.file_type().unwrap().is_file());
+        assert_eq!(entry.metadata().await.unwrap().len(), file_meta.len());
 
         // copy from pack-backed file to new destination & overwrite destination
         let dst = base.join("copied.js");
@@ -604,6 +665,13 @@ mod tests {
             &project.read("packages/demo/index.js").await.unwrap()[..],
             b"new"
         );
+        let entries = project.read_dir_with_metadata(&ws_link).await.unwrap();
+        let entry = entries
+            .iter()
+            .find(|e| e.file_name() == "index.js")
+            .unwrap();
+        assert_eq!(entry.path(), ws_link.join("index.js"));
+        assert_eq!(entry.metadata().await.unwrap().len(), 3);
         // No shadowed duplicate should exist inside physical `node_modules/demo/index.js`.
         assert!(
             tokio_fs_ext::metadata(ws_link.join("index.js"))

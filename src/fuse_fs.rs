@@ -418,6 +418,7 @@ impl FuseFs {
     }
 
     /// Try to read a directory through fuse-link indirection.
+    /// For virtual entries, use [`Self::try_metadata`] on the returned path.
     pub async fn try_read_dir(&self, path: &Path) -> Result<Option<Vec<DirEntry>>> {
         let prepared = normalize_with_cwd(path);
         match self.try_read_dir_outcome_prepared(&prepared).await? {

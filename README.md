@@ -41,11 +41,21 @@ let project = OpfsProject::default();
 let content = project.read("node_modules/react/index.js").await?;
 let entries = project.read_dir("node_modules/react/lib").await?;
 
+// Query metadata through the project when entries can point into a mounted pack.
+for entry in project.read_dir_with_metadata("node_modules/react").await? {
+    let metadata = entry.metadata().await?;
+    println!("{} ({} bytes)", entry.path().display(), metadata.len());
+}
+
 // Install from package-lock.json
 use opfs_project::package_lock::PackageLock;
 let lock = PackageLock::from_json(json_str)?;
 project.install(&lock, &Default::default()).await?;
 ```
+
+`read_dir` retains the raw `tokio_fs_ext::DirEntry` return type. Its `metadata()`
+method only sees physical OPFS files. Use `project.metadata(entry.path())` with
+those entries, or use `read_dir_with_metadata` for lazy project-aware metadata.
 
 ## Configuration
 
