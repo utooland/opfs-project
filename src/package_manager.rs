@@ -2035,7 +2035,7 @@ mod tests {
         assert!(
             dir_entries.iter().all(|e| e
                 .path()
-                .starts_with(&cwd.join("node_modules/demo/node_modules/helper"))),
+                .starts_with(cwd.join("node_modules/demo/node_modules/helper"))),
             "recursive readdir must remap paths to caller virtual location"
         );
         assert!(

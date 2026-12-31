@@ -436,19 +436,16 @@ pub(crate) async fn write_pack_in_place(
     let file_handle = open_file_handle(pack_path, true, false)
         .await
         .map_err(PackWriteError::Io)?;
-    let mut sync_handle = None;
-
-    for attempt in 0..=LOCK_RETRY_DELAYS_MS.len() {
+    let mut delays = LOCK_RETRY_DELAYS_MS.iter().copied();
+    let handle = loop {
         match JsFuture::from(file_handle.create_sync_access_handle()).await {
-            Ok(h) => {
-                sync_handle = Some(h.unchecked_into::<FileSystemSyncAccessHandle>());
-                break;
-            }
+            Ok(h) => break h.unchecked_into::<FileSystemSyncAccessHandle>(),
             Err(js_err) => {
                 let err = opfs_err(js_err);
-                if err.kind() == ErrorKind::WouldBlock && attempt < LOCK_RETRY_DELAYS_MS.len() {
-                    wasmtimer::tokio::sleep(Duration::from_millis(LOCK_RETRY_DELAYS_MS[attempt]))
-                        .await;
+                if err.kind() == ErrorKind::WouldBlock
+                    && let Some(delay_ms) = delays.next()
+                {
+                    wasmtimer::tokio::sleep(Duration::from_millis(delay_ms)).await;
                     remove_thread_local_file_cache(pack_path);
                     if has_valid_pack(pack_path, fingerprint).await {
                         return Ok(());
@@ -458,13 +455,6 @@ pub(crate) async fn write_pack_in_place(
                 return Err(PackWriteError::Io(err));
             }
         }
-    }
-
-    let Some(handle) = sync_handle else {
-        return Err(PackWriteError::Io(Error::new(
-            ErrorKind::WouldBlock,
-            "failed to acquire exclusive handle for pack file",
-        )));
     };
 
     let mut guard = SyncHandleGuard::new(handle);

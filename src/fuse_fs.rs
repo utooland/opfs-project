@@ -1,8 +1,8 @@
 //! Pack-mount (`fuse.link`) filesystem layer.
 //!
-//! A `fuse.link` file placed inside `node_modules/<pkg>/` points to an
-//! immutable `.pack` archive in the store. Legacy extracted-directory
-//! fuse indirection has been retired.
+//! A `fuse.link` file placed inside `node_modules/<pkg>/` points to either an
+//! immutable `.pack` archive in the store, a local workspace directory (`|dir`),
+//! or a legacy extracted store directory for backward-compatible reads.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -79,17 +79,42 @@ fn format_fuse_link_content(target_dir: &Path, is_pack: bool) -> String {
 }
 
 impl FuseLink {
-    /// Parse the first line of a fuse.link file.
+    /// Parse the first line of a `fuse.link` file.
+    ///
+    /// To preserve explicit `|dir` / `|pack` discriminators (for example,
+    /// workspace directories whose name ends in `.pack`), use [`Self::parse_with_kind`].
     pub fn parse(content: &str) -> Option<Self> {
         parse_fuse_link_with_kind(content).map(|(link, _)| link)
     }
 
-    /// Serialise back to the on-disk format.
-    pub fn to_content(&self) -> String {
-        format!("{}\n", self.target_dir.display())
+    /// Parse a `fuse.link` file and return `(link, is_pack)`, honoring explicit
+    /// `|dir` and `|pack` discriminators over extension-based heuristics.
+    pub fn parse_with_kind(content: &str) -> Option<(Self, bool)> {
+        parse_fuse_link_with_kind(content)
     }
 
-    /// Returns `true` when this link targets an uncompressed `.pack` archive.
+    /// Serialize back to the on-disk format using the target extension heuristic.
+    ///
+    /// Use [`Self::to_dir_content`] or [`Self::to_pack_content`] when the target
+    /// kind must be preserved explicitly (e.g. directories ending in `.pack`).
+    pub fn to_content(&self) -> String {
+        format_fuse_link_content(&self.target_dir, self.is_pack())
+    }
+
+    /// Serialize as an explicit directory `fuse.link` entry (`<path>|dir\n`).
+    pub fn to_dir_content(&self) -> String {
+        format_fuse_link_content(&self.target_dir, false)
+    }
+
+    /// Serialize as a `.pack` archive `fuse.link` entry (`<path>\n`).
+    pub fn to_pack_content(&self) -> String {
+        format_fuse_link_content(&self.target_dir, true)
+    }
+
+    /// Returns `true` when `target_dir` has a `.pack` extension.
+    ///
+    /// Because `FuseLink` keeps only `target_dir` for SemVer stability, callers
+    /// handling explicit `|dir` links should use [`Self::parse_with_kind`].
     pub fn is_pack(&self) -> bool {
         self.target_dir.extension().and_then(|s| s.to_str()) == Some("pack")
     }
@@ -1189,6 +1214,19 @@ mod tests {
             FuseLink::parse(&link.to_content()).unwrap().target_dir,
             link.target_dir
         );
+        assert!(!FuseLink::parse_with_kind(&link.to_content()).unwrap().1);
+
+        let dot_pack_dir = FuseLink {
+            target_dir: PathBuf::from("/proj/packages/demo.pack"),
+        };
+        let (parsed_dir, is_pack) =
+            FuseLink::parse_with_kind(&dot_pack_dir.to_dir_content()).unwrap();
+        assert_eq!(parsed_dir.target_dir, dot_pack_dir.target_dir);
+        assert!(!is_pack);
+        let (parsed_pack, is_pack) =
+            FuseLink::parse_with_kind(&dot_pack_dir.to_pack_content()).unwrap();
+        assert_eq!(parsed_pack.target_dir, dot_pack_dir.target_dir);
+        assert!(is_pack);
     }
 
     #[wasm_bindgen_test]
