@@ -536,6 +536,31 @@ mod tests {
             b"export const v = 1;"
         );
 
+        // A missing archive leaves local extras readable. A corrupt archive
+        // must still report the integrity error even if extras exist.
+        project.write(&extra_file, extra_bytes).await.unwrap();
+        project.write(&pack_path, b"broken").await.unwrap();
+        assert_eq!(
+            project.read(&extra_file).await.unwrap_err().kind(),
+            ErrorKind::InvalidData
+        );
+        project.remove_dir_all(&store_root).await.unwrap();
+        project.fuse_fs().clear();
+        assert_eq!(
+            project.read(&extra_file).await.unwrap().as_ref(),
+            extra_bytes
+        );
+        assert_eq!(
+            project.metadata(&extra_file).await.unwrap().len(),
+            extra_bytes.len() as u64
+        );
+        let local = project.read_dir(&pkg_link).await.unwrap();
+        assert_eq!(local.len(), 1);
+        assert_eq!(local[0].file_name(), "extra");
+        assert_eq!(
+            project.read(&file_in_pack).await.unwrap_err().kind(),
+            ErrorKind::NotFound
+        );
         project.remove_dir_all(base).await.unwrap();
         assert!(project.metadata(&pkg_link).await.is_err());
     }

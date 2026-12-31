@@ -57,6 +57,13 @@ project.install(&lock, &Default::default()).await?;
 method only sees physical OPFS files. Use `project.metadata(entry.path())` with
 those entries, or use `read_dir_with_metadata` for lazy project-aware metadata.
 
+If a store is removed, local files under the mount remain readable. Archive-only
+files need a reinstall. Corruption and other I/O errors still propagate to the caller.
+
+On warm installs, archives larger than 32 KiB defer payload verification to
+individual file reads. If a read detects a persistent CRC mismatch, it evicts
+the damaged pack and returns an error. Reinstall before retrying that read.
+
 ## Configuration
 
 | Field | Default | Description |

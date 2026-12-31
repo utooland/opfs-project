@@ -22,6 +22,7 @@ use parking_lot::Mutex;
 use tokio_fs_ext::{DirEntry, FileType, Metadata};
 
 use crate::lru::CountLru;
+use crate::pack::format::CompactPackIndex;
 use crate::pack::{
     self, DEFAULT_PACK_INDEX_CACHE_MAX_BYTES, DEFAULT_SMALL_PACK_CACHE_MAX_BYTES, PackCache,
 };
@@ -565,6 +566,27 @@ impl FuseFs {
         }
     }
 
+    /// A removed store must not hide local extras at the mount. Only a missing
+    /// archive allows this fallback. Propagate corruption and other I/O errors.
+    async fn index_for_read(&self, resolved: &Resolved) -> Result<Option<Arc<CompactPackIndex>>> {
+        match self
+            .pack_cache
+            .get_or_load_index(&resolved.entry.link.target_dir)
+            .await
+        {
+            Ok(index) => Ok(Some(index)),
+            Err(e)
+                if e.kind() == ErrorKind::NotFound
+                    && self
+                        .ensure_root_has_extra(&resolved.fuse_dir, &resolved.entry)
+                        .await =>
+            {
+                Ok(None)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
     pub(crate) async fn try_read_outcome_prepared(
         &self,
         prepared: &Path,
@@ -631,7 +653,9 @@ impl FuseFs {
         }
 
         let pack_path = &resolved.entry.link.target_dir;
-        let index = self.pack_cache.get_or_load_index(pack_path).await?;
+        let Some(index) = self.index_for_read(&resolved).await? else {
+            return Ok(FuseOutcome::NotManaged);
+        };
         if let Some(span) = index.find_file(&rel_key) {
             let bytes = self.pack_cache.read_entry(pack_path, span).await?;
             return Ok(FuseOutcome::Hit(bytes));
@@ -721,8 +745,13 @@ impl FuseFs {
                 })
                 .collect()
         } else {
-            let pack_path = &resolved.entry.link.target_dir;
-            let index = self.pack_cache.get_or_load_index(pack_path).await?;
+            let Some(index) = self.index_for_read(&resolved).await? else {
+                let mut local = read_dir_direct(prepared).await?;
+                if rel_key.is_empty() {
+                    local.retain(|entry| entry.file_name() != "fuse.link");
+                }
+                return Ok(FuseOutcome::Hit(local));
+            };
 
             if index.find_file(&rel_key).is_some() {
                 return Err(Error::new(
@@ -863,8 +892,9 @@ impl FuseFs {
             )));
         }
 
-        let pack_path = &resolved.entry.link.target_dir;
-        let index = self.pack_cache.get_or_load_index(pack_path).await?;
+        let Some(index) = self.index_for_read(&resolved).await? else {
+            return Ok(FuseOutcome::NotManaged);
+        };
         if index.has_dir(&rel_key) {
             return Ok(FuseOutcome::Hit(Metadata::new(
                 FileType::Directory,
