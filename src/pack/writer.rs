@@ -25,7 +25,7 @@ use crate::pack::format::{
     encode_compact_index, encode_meta, encode_trailer, normalize_tar_entry_path,
 };
 use crate::pack::opfs_io::{
-    bump_opfs_handle_epoch, open_dir_handle, open_file_handle, opfs_err,
+    bump_opfs_handle_epoch, open_dir_handle, open_file_handle, opfs_err, remove_file_direct,
     remove_thread_local_file_cache, virtualize_path,
 };
 
@@ -264,7 +264,14 @@ async fn remove_file_quiet(path: &Path) {
         Ok(()) => {}
         Err(e) if e.kind() == ErrorKind::NotFound => {}
         Err(e) => {
-            tracing::warn!("failed to remove file {}: {e}", path.display());
+            if let Err(de) = remove_file_direct(path).await
+                && de.kind() != ErrorKind::NotFound
+            {
+                tracing::warn!(
+                    "failed to remove file {} ({e}; direct fallback: {de})",
+                    path.display()
+                );
+            }
         }
     }
 }
@@ -605,6 +612,12 @@ fn stream_entries_into_handle(
     guard: &SyncHandleGuard,
     staging_cap: usize,
 ) -> Result<(), PackWriteError> {
+    if tgz_bytes.is_empty() {
+        return Err(PackWriteError::InvalidArchive(Error::new(
+            ErrorKind::UnexpectedEof,
+            "empty tgz archive",
+        )));
+    }
     let gz = MultiGzDecoder::new(tgz_bytes);
     let mut archive = Archive::new(gz);
     let mut writer = PackWriter::new(guard, staging_cap);
@@ -1173,23 +1186,19 @@ mod tests {
             .unwrap();
         assert!(!has_valid_pack(&small_pack, "fp-small").await);
 
-        // Reload on a fresh PackCache so `small_packs` is populated with the corrupt payload,
-        // then call `read_entry` directly (without `install`).
+        // Reload on a fresh PackCache: small-pack payload CRC32 is verified on insertion,
+        // so `get_or_load_index` immediately detects corruption, refuses to cache dirty
+        // payload bytes, and deletes the corrupt `.pack`.
         let small_cache_fresh = PackCache::new(1024 * 1024, 1024 * 1024);
-        let fresh_idx = small_cache_fresh
-            .get_or_load_index(&small_pack)
-            .await
-            .unwrap();
-        let fresh_span = fresh_idx.find_file("index.js").unwrap();
         let err = small_cache_fresh
-            .read_entry(&small_pack, fresh_span)
+            .get_or_load_index(&small_pack)
             .await
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidData);
         assert!(!small_cache_fresh.has_cached_index(&small_pack));
         assert!(tokio_fs_ext::metadata(&small_pack).await.is_err());
 
-        // 2. Large pack (> 32 KiB, forces chunked `payload_crc32` & OPFS range read path).
+        // 2. Large pack (> 32 KiB, tail-only `has_valid_pack` + per-entry CRC32 on read).
         let large_pack = base.join("large.pack");
         let large_payload: Vec<u8> = (0..(48 * 1024)).map(|i| (i % 251) as u8).collect();
         let mut large_tar = Vec::new();
@@ -1227,7 +1236,9 @@ mod tests {
         tokio_fs_ext::write(&large_pack, &large_bytes)
             .await
             .unwrap();
-        assert!(!has_valid_pack(&large_pack, "fp-large").await);
+        // Fast `has_valid_pack` checks trailer/meta/index without streaming large payloads;
+        // `read_entry` catches the corruption via per-entry CRC32 and self-heals.
+        assert!(has_valid_pack(&large_pack, "fp-large").await);
 
         let err = large_cache
             .read_entry(&large_pack, large_span)
@@ -1236,6 +1247,14 @@ mod tests {
         assert_eq!(err.kind(), ErrorKind::InvalidData);
         assert!(!large_cache.has_cached_index(&large_pack));
         assert!(tokio_fs_ext::metadata(&large_pack).await.is_err());
+
+        // 3. Empty tgz input is rejected explicitly before touching gzip/tar decoders.
+        let empty_pack = base.join("empty-input.pack");
+        assert!(matches!(
+            stream_tgz_to_pack(b"", &empty_pack, "fp-empty").await,
+            Err(PackWriteError::InvalidArchive(_))
+        ));
+        assert!(tokio_fs_ext::metadata(&empty_pack).await.is_err());
 
         let _ = tokio_fs_ext::remove_dir_all(base).await;
     }

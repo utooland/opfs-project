@@ -133,14 +133,20 @@ enum LinkState {
 
 type SharedLinkResult = Option<Arc<CachedFuseLink>>;
 type LinkFlight = (u64, Shared<LocalBoxFuture<'static, SharedLinkResult>>);
+type LinkFlightKey = (u64, PathBuf);
+
+static NEXT_FUSE_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
 
 thread_local! {
     /// Per-thread single-flight map for `fuse.link` disk probes (avoids cross-thread
     /// `spawn_local` deadlocks and duplicate concurrent probes on the same worker).
-    static LINK_IN_FLIGHT: RefCell<HashMap<PathBuf, LinkFlight>> = RefCell::new(HashMap::new());
+    /// Keyed by `(instance_id, fuse_link_path)` so multiple `FuseFs` instances on the
+    /// same worker never share or clear each other's in-flight probes.
+    static LINK_IN_FLIGHT: RefCell<HashMap<LinkFlightKey, LinkFlight>> = RefCell::new(HashMap::new());
 }
 
 struct FuseLinksState {
+    instance_id: u64,
     links: Mutex<CountLru<PathBuf, LinkState>>,
     generation: AtomicU64,
     #[cfg(test)]
@@ -161,6 +167,7 @@ impl FuseFs {
     pub fn new(fuse_cache_max_entries: usize) -> Self {
         Self {
             state: Arc::new(FuseLinksState {
+                instance_id: NEXT_FUSE_INSTANCE_ID.fetch_add(1, Ordering::Relaxed),
                 links: Mutex::new(CountLru::new(fuse_cache_max_entries)),
                 generation: AtomicU64::new(0),
                 #[cfg(test)]
@@ -305,10 +312,19 @@ impl FuseFs {
         }
 
         let cached = Arc::new(CachedFuseLink::new(link, is_pack, root_has_extra));
-        self.state
-            .links
-            .lock()
-            .insert(fuse_link_path, LinkState::Present(cached));
+        let mut links = self.state.links.lock();
+        // Adding a nested package link under an already-cached ancestor package marks
+        // that ancestor as having extra OPFS entries so `DefiniteNotFound` stays sound.
+        for ancestor_link in locate_fuse_link_files(&normalized_dst) {
+            if ancestor_link != fuse_link_path
+                && let Some(LinkState::Present(entry)) = links.get(&ancestor_link)
+            {
+                entry
+                    .root_has_extra
+                    .store(ROOT_EXTRA_TRUE, Ordering::Release);
+            }
+        }
+        links.insert(fuse_link_path, LinkState::Present(cached));
         Ok(())
     }
 
@@ -704,6 +720,8 @@ impl FuseFs {
         let is_fuse_link_file = normalized_path
             .file_name()
             .is_some_and(|name| name == "fuse.link");
+        let touches_store =
+            normalized_path.starts_with(store_root) || store_root.starts_with(normalized_path);
         let mut bumped_generation = false;
         if kind == MutationKind::Remove || is_fuse_link_file {
             // Bump generation BEFORE locking caches to prevent stale loader writes.
@@ -717,8 +735,8 @@ impl FuseFs {
             self.pack_cache.evict_prefix(store_root);
         }
 
+        let mut invalidated_link = false;
         {
-            let mut invalidated_link = false;
             let mut links = self.state.links.lock();
             links.retain(|fuse_link_path, state| {
                 let Some(fuse_dir) = fuse_link_path.parent() else {
@@ -738,7 +756,8 @@ impl FuseFs {
                         true
                     }
                     LinkState::Absent => match kind {
-                        MutationKind::Remove => false,
+                        // Deleting a file/dir cannot cause a previously absent fuse.link to appear.
+                        MutationKind::Remove => true,
                         MutationKind::Write | MutationKind::Create => {
                             let keep = !fuse_link_path.starts_with(normalized_path);
                             if !keep {
@@ -756,7 +775,11 @@ impl FuseFs {
             }
         }
 
-        if kind == MutationKind::Remove {
+        // Only flush global OPFS handle caches when a removal actually touched
+        // store artifacts or a fuse.link / managed package directory; deleting
+        // unrelated build outputs (e.g. `dist/chunk.js`) preserves warm handles.
+        if kind == MutationKind::Remove && !touches_store && (invalidated_link || is_fuse_link_file)
+        {
             pack::opfs_io::bump_opfs_handle_epoch();
         }
     }
@@ -765,7 +788,8 @@ impl FuseFs {
     pub fn clear(&self) {
         self.state.generation.fetch_add(1, Ordering::Release);
         self.state.links.lock().clear();
-        LINK_IN_FLIGHT.with(|m| m.borrow_mut().clear());
+        let instance_id = self.state.instance_id;
+        LINK_IN_FLIGHT.with(|m| m.borrow_mut().retain(|(id, _), _| *id != instance_id));
         self.pack_cache.clear();
     }
 
@@ -843,9 +867,11 @@ impl FuseFs {
         }
 
         let start_gen = self.state.generation.load(Ordering::Acquire);
+        let instance_id = self.state.instance_id;
+        let flight_key = (instance_id, fuse_link_path.to_path_buf());
         let shared = LINK_IN_FLIGHT.with(|map| {
             let mut m = map.borrow_mut();
-            if let Some((flight_gen, existing)) = m.get(fuse_link_path)
+            if let Some((flight_gen, existing)) = m.get(&flight_key)
                 && *flight_gen == start_gen
             {
                 return existing.clone();
@@ -853,9 +879,10 @@ impl FuseFs {
 
             let state_arc = Arc::clone(&self.state);
             let key = fuse_link_path.to_path_buf();
+            let guard_key = flight_key.clone();
             let fut: LocalBoxFuture<'static, SharedLinkResult> = async move {
                 struct LinkFlightGuard {
-                    key: PathBuf,
+                    key: LinkFlightKey,
                     start_gen: u64,
                 }
                 impl Drop for LinkFlightGuard {
@@ -871,7 +898,7 @@ impl FuseFs {
                     }
                 }
                 let _flight_guard = LinkFlightGuard {
-                    key: key.clone(),
+                    key: guard_key,
                     start_gen,
                 };
 
@@ -915,7 +942,7 @@ impl FuseFs {
             .boxed_local();
 
             let shared = fut.shared();
-            m.insert(fuse_link_path.to_path_buf(), (start_gen, shared.clone()));
+            m.insert(flight_key, (start_gen, shared.clone()));
             shared
         });
 
@@ -1195,6 +1222,48 @@ mod tests {
             FuseOutcome::NotManaged
         ));
 
+        // Unrelated Remove (e.g. deleting dist/chunk.js) MUST NOT bump global handle epoch
+        // or drop cached Absent link entries.
+        let absent_pkg = base.join("node_modules/absent-pkg/index.js");
+        assert!(fs.try_read(&absent_pkg).await.unwrap().is_none());
+        let absent_reads_before = fs.state.link_disk_reads.load(Ordering::Relaxed);
+        let epoch_before_unrelated_rm = pack::opfs_io::current_opfs_handle_epoch();
+        fs.invalidate_path(
+            &base.join("dist/chunk.js"),
+            &store_root,
+            MutationKind::Remove,
+        );
+        assert_eq!(
+            pack::opfs_io::current_opfs_handle_epoch(),
+            epoch_before_unrelated_rm,
+            "unrelated Remove must not flush OPFS handle epoch"
+        );
+        assert!(fs.try_read(&absent_pkg).await.unwrap().is_none());
+        assert_eq!(
+            fs.state.link_disk_reads.load(Ordering::Relaxed),
+            absent_reads_before,
+            "unrelated Remove must preserve Absent fuse.link cache"
+        );
+
+        // Creating a nested link under a cached parent with root_has_extra=false must
+        // mark the parent as having extra entries.
+        let nested_dst = pkg_dst.join("node_modules/nested-child");
+        fs.create_fuse_link_with_hint(&pack_path, &nested_dst, true, Some(false), true)
+            .await
+            .unwrap();
+        let parent_link = pkg_dst.join("fuse.link");
+        {
+            let mut links = fs.state.links.lock();
+            let Some(LinkState::Present(entry)) = links.get(&parent_link) else {
+                panic!("parent link missing from cache");
+            };
+            assert_eq!(
+                entry.root_has_extra.load(Ordering::Acquire),
+                ROOT_EXTRA_TRUE,
+                "nested create_fuse_link_with_hint must mark cached ancestor root_has_extra"
+            );
+        }
+
         // Direct fuse.link file mutation MUST drop the cached link.
         let link_file = pkg_dst.join("fuse.link");
         fs.invalidate_path(&link_file, &store_root, MutationKind::Remove);
@@ -1206,7 +1275,7 @@ mod tests {
         assert!(!fs.pack_cache.has_cached_index(&pack_path));
         assert!(
             pack::opfs_io::current_opfs_handle_epoch() > epoch_before_write,
-            "Remove must bump global OPFS handle epoch"
+            "Remove affecting store/links must bump global OPFS handle epoch"
         );
 
         fs.clear();
@@ -1355,6 +1424,25 @@ mod tests {
         w.unwrap();
         let after_race = project.read("node_modules/demo/index.js").await.unwrap();
         assert_eq!(&after_race[..], b"old");
+
+        // 5. Clearing a second independent FuseFs instance must NOT clear or interfere
+        // with the first instance's in-flight probes.
+        let other = FuseFs::new(100);
+        project.fuse_fs().clear();
+        let mut isolated_fut = Box::pin(project.read("node_modules/demo/index.js"));
+        assert!(matches!(
+            futures::poll!(isolated_fut.as_mut()),
+            Poll::Pending
+        ));
+        other.clear();
+        LINK_IN_FLIGHT.with(|m| {
+            let map = m.borrow();
+            assert!(
+                map.contains_key(&(project.fuse_fs().state.instance_id, link_path.clone())),
+                "other FuseFs::clear must not remove this instance's LINK_IN_FLIGHT entry"
+            );
+        });
+        assert_eq!(&isolated_fut.await.unwrap()[..], b"old");
 
         project.set_cwd(&prev_cwd);
         project.fuse_fs().clear();

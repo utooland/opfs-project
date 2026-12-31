@@ -16,8 +16,8 @@ use web_sys::{
 use crate::lru::CountLru;
 use crate::path_util::absolutize;
 
-const THREAD_FILE_CACHE_MAX_ENTRIES: usize = 128;
-const THREAD_DIR_CACHE_MAX_ENTRIES: usize = 128;
+const THREAD_FILE_CACHE_MAX_ENTRIES: usize = 1024;
+const THREAD_DIR_CACHE_MAX_ENTRIES: usize = 1024;
 
 /// Global epoch bumped only on directory/file removal or full `clear()` so
 /// every worker thread lazily drops potentially stale OPFS handles.
@@ -206,13 +206,13 @@ pub(crate) async fn open_dir_handle(
         }
 
         if let Some(js_err) = failed {
-            if attempt == 0 && used_cached_base && !probe_mode {
-                if is_not_found_error(&js_err) {
-                    evict_dir_chain(virt);
-                    continue;
-                }
+            if attempt == 0 && used_cached_base {
                 if is_stale_non_not_found(&js_err) {
                     clear_thread_local_dir_cache();
+                    continue;
+                }
+                if !probe_mode && is_not_found_error(&js_err) {
+                    evict_dir_chain(virt);
                     continue;
                 }
             }
@@ -247,13 +247,13 @@ pub(crate) async fn open_file_handle(
         match JsFuture::from(dir.get_file_handle_with_options(&file_name, &opts)).await {
             Ok(h) => return Ok(h.unchecked_into::<FileSystemFileHandle>()),
             Err(js_err) => {
-                if attempt == 0 && !probe_mode {
-                    if is_not_found_error(&js_err) {
-                        evict_dir_chain(parent);
-                        continue;
-                    }
+                if attempt == 0 {
                     if is_stale_non_not_found(&js_err) {
                         clear_thread_local_dir_cache();
+                        continue;
+                    }
+                    if !probe_mode && is_not_found_error(&js_err) {
+                        evict_dir_chain(parent);
                         continue;
                     }
                 }

@@ -21,7 +21,7 @@ use crate::pack::format::{
     decode_compact_index, decode_meta,
 };
 use crate::pack::opfs_io::{
-    bump_opfs_handle_epoch, open_pack_file_snapshot, read_blob_range_resilient,
+    bump_opfs_handle_epoch, open_pack_file_snapshot, read_blob_range_resilient, remove_file_direct,
     remove_thread_local_file_cache,
 };
 
@@ -30,14 +30,20 @@ pub(crate) const DEFAULT_SMALL_PACK_CACHE_MAX_BYTES: usize = 6 * 1024 * 1024;
 
 type SharedIndexResult = Result<Arc<CompactPackIndex>, Arc<io::Error>>;
 type IndexFlight = (u64, Shared<LocalBoxFuture<'static, SharedIndexResult>>);
+type IndexFlightKey = (u64, PathBuf);
+
+static NEXT_PACK_CACHE_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
 
 thread_local! {
     /// Per-thread single-flight map avoids cross-thread `spawn_local` deadlocks
     /// when one worker blocks inside `readSync` or synchronous tar/gzip decoding.
-    static INDEX_IN_FLIGHT: RefCell<HashMap<PathBuf, IndexFlight>> = RefCell::new(HashMap::new());
+    /// Keyed by `(instance_id, pack_path)` so multiple `PackCache` instances on the
+    /// same worker remain isolated.
+    static INDEX_IN_FLIGHT: RefCell<HashMap<IndexFlightKey, IndexFlight>> = RefCell::new(HashMap::new());
 }
 
 struct PackCacheInner {
+    instance_id: u64,
     indices: Mutex<ByteLru<PathBuf, Arc<CompactPackIndex>>>,
     small_packs: Mutex<ByteLru<PathBuf, Bytes>>,
     generation: AtomicU64,
@@ -50,12 +56,11 @@ pub(crate) struct PackCache {
     inner: Arc<PackCacheInner>,
 }
 
-const PAYLOAD_VERIFY_CHUNK_BYTES: u64 = 256 * 1024;
-
 impl PackCache {
     pub(crate) fn new(index_max_bytes: usize, small_pack_max_bytes: usize) -> Self {
         Self {
             inner: Arc::new(PackCacheInner {
+                instance_id: NEXT_PACK_CACHE_INSTANCE_ID.fetch_add(1, Ordering::Relaxed),
                 indices: Mutex::new(ByteLru::new(index_max_bytes)),
                 small_packs: Mutex::new(ByteLru::new(small_pack_max_bytes)),
                 generation: AtomicU64::new(0),
@@ -78,9 +83,11 @@ impl PackCache {
         }
 
         let start_gen = self.inner.generation.load(Ordering::Acquire);
+        let instance_id = self.inner.instance_id;
+        let flight_key = (instance_id, pack_path.to_path_buf());
         let shared = INDEX_IN_FLIGHT.with(|map| {
             let mut m = map.borrow_mut();
-            if let Some((flight_gen, existing)) = m.get(pack_path)
+            if let Some((flight_gen, existing)) = m.get(&flight_key)
                 && *flight_gen == start_gen
             {
                 return existing.clone();
@@ -88,12 +95,34 @@ impl PackCache {
 
             let inner = Arc::clone(&self.inner);
             let key = pack_path.to_path_buf();
+            let guard_key = flight_key.clone();
             let fut: LocalBoxFuture<'static, SharedIndexResult> = async move {
+                struct IndexFlightGuard {
+                    key: IndexFlightKey,
+                    start_gen: u64,
+                }
+                impl Drop for IndexFlightGuard {
+                    fn drop(&mut self) {
+                        INDEX_IN_FLIGHT.with(|flight| {
+                            let mut fm = flight.borrow_mut();
+                            if let Some((g, _)) = fm.get(&self.key)
+                                && *g == self.start_gen
+                            {
+                                fm.remove(&self.key);
+                            }
+                        });
+                    }
+                }
+                let _flight_guard = IndexFlightGuard {
+                    key: guard_key,
+                    start_gen,
+                };
+
                 #[cfg(test)]
                 inner.index_load_count.fetch_add(1, Ordering::Relaxed);
 
                 let loaded = load_index_and_optional_payload(&key).await;
-                let result = match loaded {
+                match loaded {
                     Ok((index, maybe_small_payload)) => {
                         let arc_idx = Arc::new(index);
                         let est = arc_idx.estimated_bytes;
@@ -113,27 +142,22 @@ impl PackCache {
                         }
                         Ok(arc_idx)
                     }
-                    Err(err) => {
+                    Err(LoadPackError::SmallPayloadCorrupt(err)) => {
+                        inner.evict_prefix(&key);
+                        remove_corrupt_pack_file(&key).await;
+                        Err(Arc::new(err))
+                    }
+                    Err(LoadPackError::Io(err)) => {
                         // Evict cached File snapshot on decode/CRC/bounds error.
                         remove_thread_local_file_cache(&key);
                         Err(Arc::new(err))
                     }
-                };
-
-                INDEX_IN_FLIGHT.with(|flight| {
-                    let mut fm = flight.borrow_mut();
-                    if let Some((g, _)) = fm.get(&key)
-                        && *g == start_gen
-                    {
-                        fm.remove(&key);
-                    }
-                });
-                result
+                }
             }
             .boxed_local();
 
             let shared = fut.shared();
-            m.insert(pack_path.to_path_buf(), (start_gen, shared.clone()));
+            m.insert(flight_key, (start_gen, shared.clone()));
             shared
         });
 
@@ -145,7 +169,7 @@ impl PackCache {
 
     async fn handle_payload_corruption(&self, pack_path: &Path) -> io::Error {
         self.evict_prefix(pack_path);
-        let _ = tokio_fs_ext::remove_file(pack_path).await;
+        remove_corrupt_pack_file(pack_path).await;
         Error::new(
             ErrorKind::InvalidData,
             format!("pack entry CRC32 mismatch: {}", pack_path.display()),
@@ -173,25 +197,22 @@ impl PackCache {
             let start = span.offset as usize;
             let slice_end = start + span.len as usize;
             if slice_end <= small.len() {
-                let slice = small.slice(start..slice_end);
-                if crc32fast::hash(&slice) == span.crc32 {
-                    return Ok(slice);
-                }
-                // Re-read from OPFS below to avoid deleting a pack replaced concurrently.
-                self.inner.small_packs.lock().retain(|k| k != pack_path);
-                remove_thread_local_file_cache(pack_path);
+                // `small_packs` payloads are validated against `meta.payload_crc32`
+                // on insertion so repeated RAM hits avoid per-read scalar CRC32 overhead.
+                return Ok(small.slice(start..slice_end));
             }
         }
 
+        let expected_len = span.len as usize;
         let bytes = read_blob_range_resilient(pack_path, span.offset, end, false).await?;
-        if crc32fast::hash(&bytes) == span.crc32 {
+        if bytes.len() == expected_len && crc32fast::hash(&bytes) == span.crc32 {
             return Ok(Bytes::from(bytes));
         }
 
         // Second check after dropping thread-local File handle to rule out stale snapshots.
         remove_thread_local_file_cache(pack_path);
         let fresh_bytes = read_blob_range_resilient(pack_path, span.offset, end, false).await?;
-        if crc32fast::hash(&fresh_bytes) == span.crc32 {
+        if fresh_bytes.len() == expected_len && crc32fast::hash(&fresh_bytes) == span.crc32 {
             return Ok(Bytes::from(fresh_bytes));
         }
 
@@ -200,21 +221,15 @@ impl PackCache {
 
     /// Prefix-evict matching `.pack` entries and bump global handle epoch.
     pub(crate) fn evict_prefix(&self, prefix: &Path) {
-        // Always bump generation BEFORE taking cache locks.
-        self.inner.generation.fetch_add(1, Ordering::Release);
-        self.inner.indices.lock().retain(|k| !k.starts_with(prefix));
-        self.inner
-            .small_packs
-            .lock()
-            .retain(|k| !k.starts_with(prefix));
-        bump_opfs_handle_epoch();
+        self.inner.evict_prefix(prefix);
     }
 
     pub(crate) fn clear(&self) {
         self.inner.generation.fetch_add(1, Ordering::Release);
         self.inner.indices.lock().clear();
         self.inner.small_packs.lock().clear();
-        INDEX_IN_FLIGHT.with(|m| m.borrow_mut().clear());
+        let instance_id = self.inner.instance_id;
+        INDEX_IN_FLIGHT.with(|m| m.borrow_mut().retain(|(id, _), _| *id != instance_id));
         bump_opfs_handle_epoch();
     }
 
@@ -227,6 +242,30 @@ impl PackCache {
     pub(crate) fn has_cached_index(&self, pack_path: &Path) -> bool {
         self.inner.indices.lock().get_cloned(pack_path).is_some()
     }
+}
+
+impl PackCacheInner {
+    fn evict_prefix(&self, prefix: &Path) {
+        // Always bump generation BEFORE taking cache locks.
+        self.generation.fetch_add(1, Ordering::Release);
+        self.indices.lock().retain(|k| !k.starts_with(prefix));
+        self.small_packs.lock().retain(|k| !k.starts_with(prefix));
+        bump_opfs_handle_epoch();
+    }
+}
+
+async fn remove_corrupt_pack_file(pack_path: &Path) {
+    remove_thread_local_file_cache(pack_path);
+    if let Err(e) = tokio_fs_ext::remove_file(pack_path).await
+        && e.kind() != ErrorKind::NotFound
+    {
+        let _ = remove_file_direct(pack_path).await;
+    }
+}
+
+enum LoadPackError {
+    SmallPayloadCorrupt(io::Error),
+    Io(io::Error),
 }
 
 async fn read_exact_blob_range(
@@ -272,6 +311,8 @@ async fn read_section_with_tail(
     }
 }
 
+const INDEX_VERIFY_CHUNK_BYTES: u64 = 256 * 1024;
+
 async fn hash_section_with_tail(
     pack_path: &Path,
     window: &TailWindow<'_>,
@@ -284,7 +325,7 @@ async fn hash_section_with_tail(
     if let Some((p_start, p_end)) = prefix {
         let mut pos = p_start;
         while pos < p_end {
-            let chunk_end = (pos + PAYLOAD_VERIFY_CHUNK_BYTES).min(p_end);
+            let chunk_end = (pos + INDEX_VERIFY_CHUNK_BYTES).min(p_end);
             let chunk = read_exact_blob_range(pack_path, pos, chunk_end, probe_mode).await?;
             hasher.update(&chunk);
             pos = chunk_end;
@@ -296,38 +337,44 @@ async fn hash_section_with_tail(
     Ok(hasher.finalize())
 }
 
-async fn load_index_and_optional_payload(
+async fn load_index_and_optional_payload_once(
     pack_path: &Path,
-) -> io::Result<(CompactPackIndex, Option<Bytes>)> {
-    let file = open_pack_file_snapshot(pack_path, false).await?;
+) -> Result<(CompactPackIndex, Option<Bytes>), LoadPackError> {
+    let file = open_pack_file_snapshot(pack_path, false)
+        .await
+        .map_err(LoadPackError::Io)?;
     let file_size = file.size() as u64;
     if file_size < PACK_TRAILER_LEN {
-        return Err(Error::new(
+        return Err(LoadPackError::Io(Error::new(
             ErrorKind::InvalidData,
             "pack file smaller than trailer",
-        ));
+        )));
     }
 
     let tail_start = file_size.saturating_sub(PACK_TAIL_READ_BYTES);
-    let tail = read_blob_range_resilient(pack_path, tail_start, file_size, false).await?;
-    let window = TailWindow::new(&tail, tail_start, file_size)?;
-    let bounds = window.parse_trailer()?;
+    let tail = read_blob_range_resilient(pack_path, tail_start, file_size, false)
+        .await
+        .map_err(LoadPackError::Io)?;
+    let window = TailWindow::new(&tail, tail_start, file_size).map_err(LoadPackError::Io)?;
+    let bounds = window.parse_trailer().map_err(LoadPackError::Io)?;
     let trailer_start = file_size - PACK_TRAILER_LEN;
 
     // Validate meta CRC32 from the same read when covered (fetch exact span otherwise).
-    if let Some(meta_slice) = window.slice_if_covered(bounds.meta_offset, trailer_start) {
-        let _ = decode_meta(meta_slice, bounds)?;
+    let meta = if let Some(meta_slice) = window.slice_if_covered(bounds.meta_offset, trailer_start)
+    {
+        decode_meta(meta_slice, bounds).map_err(LoadPackError::Io)?
     } else {
         let meta_bytes =
             read_section_with_tail(pack_path, &window, bounds.meta_offset, trailer_start, false)
-                .await?;
-        let _ = decode_meta(&meta_bytes, bounds)?;
-    }
+                .await
+                .map_err(LoadPackError::Io)?;
+        decode_meta(&meta_bytes, bounds).map_err(LoadPackError::Io)?
+    };
 
     let index = if let Some(index_slice) =
         window.slice_if_covered(bounds.index_offset, bounds.meta_offset)
     {
-        decode_compact_index(index_slice, bounds)?
+        decode_compact_index(index_slice, bounds).map_err(LoadPackError::Io)?
     } else {
         let combined = read_section_with_tail(
             pack_path,
@@ -336,15 +383,29 @@ async fn load_index_and_optional_payload(
             bounds.meta_offset,
             false,
         )
-        .await?;
-        decode_compact_index(&combined, bounds)?
+        .await
+        .map_err(LoadPackError::Io)?;
+        decode_compact_index(&combined, bounds).map_err(LoadPackError::Io)?
     };
 
-    // Strict invariant: cache full payload only when the entire file fit inside the 32 KiB read.
+    // Strict invariant: cache full payload only when the entire file fit inside the 32 KiB read
+    // AND its payload CRC32 matches `meta.payload_crc32`, so RAM hits need no per-read CRC32.
     let small_payload = if window.tail_start() == 0 {
-        window
+        let slice = window
             .slice_if_covered(0, bounds.index_offset)
-            .map(Bytes::copy_from_slice)
+            .ok_or_else(|| {
+                LoadPackError::Io(Error::new(
+                    ErrorKind::InvalidData,
+                    "small pack payload out of tail window",
+                ))
+            })?;
+        if crc32fast::hash(slice) != meta.payload_crc32 {
+            return Err(LoadPackError::SmallPayloadCorrupt(Error::new(
+                ErrorKind::InvalidData,
+                format!("small pack payload CRC32 mismatch: {}", pack_path.display()),
+            )));
+        }
+        Some(Bytes::copy_from_slice(slice))
     } else {
         None
     };
@@ -352,10 +413,26 @@ async fn load_index_and_optional_payload(
     Ok((index, small_payload))
 }
 
-/// Full validity check reading Trailer + Meta (`CRC32` + fingerprint) + Index `CRC32`
-/// + Payload `CRC32`. Packs `<= PACK_TAIL_READ_BYTES` (32 KiB) validate everything in
-/// a single Blob slice with zero extra I/O; larger packs stream `[0 .. index_offset)`
-/// in 256 KiB chunks so any single-bit payload corruption heals in a single `install()`.
+async fn load_index_and_optional_payload(
+    pack_path: &Path,
+) -> Result<(CompactPackIndex, Option<Bytes>), LoadPackError> {
+    match load_index_and_optional_payload_once(pack_path).await {
+        Err(LoadPackError::SmallPayloadCorrupt(_)) => {
+            // Re-read once with a fresh File handle to rule out a stale cross-tab snapshot.
+            remove_thread_local_file_cache(pack_path);
+            load_index_and_optional_payload_once(pack_path).await
+        }
+        other => other,
+    }
+}
+
+/// Fast structural validity check for warm `install()`: validates Trailer + Meta
+/// (`CRC32` + fingerprint) + Index `CRC32`, plus `payload_crc32` when the whole
+/// file fits inside the single 32 KiB tail read (`tail_start == 0`, zero extra I/O).
+///
+/// Larger packs (`> 32 KiB`) skip full-payload streaming on install to keep warm
+/// installs O(1) I/O per package; per-entry CRC32 verification and self-healing
+/// eviction run on `read_entry`.
 pub(crate) async fn has_valid_pack(pack_path: &Path, expected_fp: &str) -> bool {
     let Ok(file) = open_pack_file_snapshot(pack_path, true).await else {
         return false;
@@ -421,16 +498,15 @@ pub(crate) async fn has_valid_pack(pack_path: &Path, expected_fp: &str) -> bool 
         return false;
     }
 
-    let Ok(payload_crc) =
-        hash_section_with_tail(pack_path, &window, 0, bounds.index_offset, true).await
-    else {
-        remove_thread_local_file_cache(pack_path);
-        return false;
-    };
-
-    if payload_crc != meta.payload_crc32 {
-        remove_thread_local_file_cache(pack_path);
-        return false;
+    if window.tail_start() == 0 {
+        let Some(payload_slice) = window.slice_if_covered(0, bounds.index_offset) else {
+            remove_thread_local_file_cache(pack_path);
+            return false;
+        };
+        if crc32fast::hash(payload_slice) != meta.payload_crc32 {
+            remove_thread_local_file_cache(pack_path);
+            return false;
+        }
     }
 
     true
