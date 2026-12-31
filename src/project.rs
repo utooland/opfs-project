@@ -157,7 +157,7 @@ impl OpfsProject {
         let store_root = absolutize(self.store.root(), cwd);
         let target = self
             .fuse_fs
-            .resolve_mutation_target(prepared, cwd, &store_root, kind)
+            .resolve_mutation_target(prepared, cwd, self.store.root(), kind)
             .await?;
         match target {
             MutationTarget::Direct => apply(prepared).await?,

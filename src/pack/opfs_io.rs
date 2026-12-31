@@ -312,6 +312,28 @@ pub(crate) async fn read_blob_range_resilient(
     unreachable!()
 }
 
+/// Publish a small installation file. Another worker can remove a cached
+/// parent between installations. Recreate that chain from the OPFS root
+/// once, without retrying permission, quota or exclusive lock errors.
+pub(crate) async fn write_with_parents(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "missing parent"))?;
+    let result = async {
+        tokio_fs_ext::create_dir_all(parent).await?;
+        tokio_fs_ext::write(path, bytes).await
+    }
+    .await;
+    match result {
+        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::InvalidInput) => {
+            evict_dir_chain(parent);
+            open_dir_handle(parent, true, false).await?;
+            tokio_fs_ext::write(path, bytes).await
+        }
+        other => other,
+    }
+}
+
 /// Remove a file directly via a freshly resolved OPFS directory handle, bypassing
 /// `tokio-fs-ext`'s cached parent handles (which can go stale across browser tabs).
 pub(crate) async fn remove_file_direct(path: &Path) -> io::Result<()> {

@@ -133,6 +133,18 @@ impl<K: Eq + Hash, V> ByteLru<K, V> {
         self.map.get(key).map(|(v, _)| v.clone())
     }
 
+    pub(crate) fn contains_key<Q>(&self, key: &Q) -> bool
+    where
+        K: Borrow<Q>,
+        Q: Eq + Hash + ?Sized,
+    {
+        self.map.contains_key(key)
+    }
+
+    pub(crate) fn keys(&self) -> impl Iterator<Item = &K> {
+        self.map.keys()
+    }
+
     pub(crate) fn insert(&mut self, key: K, value: V, size_bytes: usize) {
         if let Some((_, prev_size)) = self.map.remove(&key) {
             self.total_bytes = self.total_bytes.saturating_sub(prev_size);

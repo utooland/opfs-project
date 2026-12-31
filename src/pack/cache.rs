@@ -223,6 +223,27 @@ impl PackCache {
         Err(self.handle_payload_corruption(pack_path).await)
     }
 
+    // A project may open a pack without having installed it. Check both
+    // independently bounded caches and loads that have yet to publish an index.
+    pub(crate) fn tracks_path(&self, path: &Path, recursive: bool) -> bool {
+        let matches = |key: &PathBuf| key == path || (recursive && key.starts_with(path));
+        if INDEX_IN_FLIGHT.with(|flights| {
+            flights
+                .borrow()
+                .keys()
+                .any(|(id, key)| *id == self.inner.instance_id && matches(key))
+        }) {
+            return true;
+        }
+        if recursive {
+            self.inner.indices.lock().keys().any(matches)
+                || self.inner.small_packs.lock().keys().any(matches)
+        } else {
+            self.inner.indices.lock().contains_key(path)
+                || self.inner.small_packs.lock().contains_key(path)
+        }
+    }
+
     /// Prefix-evict matching `.pack` entries and bump global handle epoch.
     pub(crate) fn evict_prefix(&self, prefix: &Path) {
         self.inner.evict_prefix(prefix);

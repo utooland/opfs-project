@@ -57,6 +57,9 @@ those entries, or use `read_dir_with_metadata` for lazy project-aware metadata.
 
 If a store is removed, local files under the mount remain readable. Archive-only
 files need a reinstall. Corruption and other I/O errors still propagate to the caller.
+If an upgrade replaces a directory with a file, reads, listings and metadata
+queries below that file return `NotADirectory`. Local files remain on disk
+and become visible again when the mounted package exposes a directory there.
 
 On warm installs, archives larger than 32 KiB defer payload verification to
 individual file reads. If a read detects a persistent CRC mismatch, it evicts
@@ -64,18 +67,30 @@ the damaged pack and returns an error. Reinstall before retrying that read.
 
 ## Updating dependencies
 
-Pass the complete lockfile to `install`. A package that disappears from the
-lockfile, including a nested dependency hoisted to the root, can lose its old
-mount. The installer stores the registry mount paths and their pack targets in
-`<store_root>/.opfs-project/<project-id>.mounts-v1.json`. The project ID is
-derived from the working directory at the start of the install. Projects that
-share a store keep separate records.
+Pass the complete lockfile to `install`. The installer uses the Web Locks API
+to serialize installs at the same project root and in its subprojects across
+workers and tabs. Sibling projects can install concurrently.
 
-The installer prepares the archives before changing the mounts. A download
-failure leaves the previous links in place. A later error while publishing
-links can leave a partial update. Retry the install with the complete lockfile.
-When retiring a previously recorded registry link, the installer checks that
-it still points to the recorded pack. User files alongside the link are kept.
+The installer records registry packs and workspace aliases in
+`<store_root>/.opfs-project/<project-id>.mounts-v2.json`. The ID comes from
+the working directory at the start of the install. Projects sharing a store
+keep separate records. The installer can read v1 registry records. On the
+first upgrade without a record it also checks nested links under active
+packages and workspaces, leaving unknown top-level packages alone.
+
+Downloads finish before links change. The installer records the proposed
+mounts before publishing them. An error during publication can leave a
+partial tree. Run `install` again with the desired complete lockfile, including
+the previous one to roll back. The next install checks the interrupted
+update against the links on disk. It retires a link only when its kind and
+target still match and no other project in the store claims the same link.
+Workspace sources and local files alongside the links are preserved.
+
+Reopen a project with the same store configuration to keep writing through
+workspace aliases after changing directories. Legacy `.tgz` files lack the
+registry origin in their cache key. Offline migration requires an `integrity`
+or `shasum` in the lockfile. Without one, the installer needs a pack already
+associated with the requested URL or a successful registry download.
 
 ## Configuration
 

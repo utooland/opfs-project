@@ -26,6 +26,8 @@ pub mod error;
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
 pub mod fuse_fs;
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
+mod mounts;
+#[cfg(all(target_family = "wasm", target_os = "unknown"))]
 pub mod package_lock;
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
 pub mod package_manager;

@@ -468,3 +468,556 @@ async fn extra_files_allowed_in_virtual_directories_only() {
     let err = p.create_dir(src.join("index.js")).await.unwrap_err();
     assert_eq!(err.kind(), ErrorKind::NotADirectory);
 }
+
+fn reopen(p: &OpfsProject) -> OpfsProject {
+    OpfsProject::new(p.config().clone())
+}
+
+#[wasm_bindgen_test]
+async fn upgrading_parent_preserves_reassigned_nested_mount() {
+    let p = setup("nested-reassignment", false).await;
+    prepare_registry_tree(&p).await;
+    let other = tokio_fs_ext::read_to_string("node_modules/helper/fuse.link")
+        .await
+        .unwrap();
+    let nested = "node_modules/demo/node_modules/helper/fuse.link";
+    p.write(nested, &other).await.unwrap();
+    let replacement = package(&p, "demo", "2.0.0").await;
+    install(&reopen(&p), json!({"node_modules/demo": replacement})).await;
+    assert_eq!(tokio_fs_ext::read_to_string(nested).await.unwrap(), other);
+    assert_eq!(reopen(&p).read(NESTED).await.unwrap().as_ref(), b"2.0.0");
+}
+
+#[wasm_bindgen_test]
+async fn independent_workspace_install_survives_first_and_repeated_parent_installs() {
+    let p = setup("independent", false).await;
+    let root = p.cwd();
+    p.create_dir_all("packages/demo").await.unwrap();
+    p.set_cwd(root.join("packages/demo"));
+    install(
+        &p,
+        json!({"node_modules/helper": package(&p, "helper", "1.0.0").await}),
+    )
+    .await;
+    p.set_cwd(&root);
+    for _ in 0..2 {
+        let q = reopen(&p);
+        install(&q, workspace()).await;
+        assert_eq!(q.read(WS_CHILD).await.unwrap().as_ref(), b"1.0.0");
+        assert_eq!(q.read(NESTED).await.unwrap().as_ref(), b"1.0.0");
+    }
+}
+
+async fn share_workspace_child(version: &str) {
+    let p = setup(&format!("shared-child-{version}"), false).await;
+    let root = p.cwd();
+    prepare_workspace(&p).await;
+    let child = reopen(&p);
+    child.set_cwd(root.join("packages/demo"));
+    let helper = package(&child, "helper", version).await;
+    install(&child, json!({"node_modules/helper": helper})).await;
+    p.set_cwd(&root);
+    let mut next = workspace();
+    next["node_modules/helper"] = package(&p, "helper", "1.1.0").await;
+    install(&p, next).await;
+    assert_eq!(p.read(WS_CHILD).await.unwrap().as_ref(), version.as_bytes());
+    assert_eq!(p.read(ROOT).await.unwrap().as_ref(), b"1.1.0");
+    // Only the child still claims this path. Its own removal must work.
+    child.set_cwd(root.join("packages/demo"));
+    install(&child, json!({})).await;
+    missing(&child, ROOT).await;
+}
+
+#[wasm_bindgen_test]
+async fn workspace_child_reassigned_to_an_independent_project() {
+    share_workspace_child("2.0.0").await;
+}
+
+#[wasm_bindgen_test]
+async fn two_projects_claiming_the_same_pack_at_the_same_path() {
+    share_workspace_child("1.0.0").await;
+}
+
+#[wasm_bindgen_test]
+async fn workspace_hoist_upgrades_an_install_without_an_inventory() {
+    let p = setup("legacy-workspace", false).await;
+    prepare_workspace(&p).await;
+    p.remove_dir_all("stores/.opfs-project").await.unwrap();
+    hoist(&reopen(&p)).await;
+}
+
+#[wasm_bindgen_test]
+async fn concurrent_complete_installs_leave_exactly_one_tree() {
+    let a = setup("concurrent", false).await;
+    let b = reopen(&a);
+    let demo = lock(json!({"node_modules/demo": package(&a, "demo", "1.0.0").await}));
+    let helper = lock(json!({"node_modules/helper": package(&a, "helper", "1.0.0").await}));
+    let opts = Default::default();
+    let (left, right) = futures::join!(a.install(&demo, &opts), b.install(&helper, &opts));
+    left.unwrap();
+    right.unwrap();
+    let check = reopen(&a);
+    assert_ne!(
+        check.read(INDEX).await.is_ok(),
+        check.read(ROOT).await.is_ok()
+    );
+    install(&check, json!({})).await;
+    check.fuse_fs().clear();
+    missing(&check, INDEX).await;
+    missing(&check, ROOT).await;
+}
+
+#[wasm_bindgen_test]
+async fn workspace_alias_rename_and_removal_preserve_sources_and_local_files() {
+    let p = setup("alias-rename", false).await;
+    p.create_dir_all("packages/demo.pack").await.unwrap();
+    let source = "packages/demo.pack/index.js";
+    p.write(source, b"source").await.unwrap();
+    let link = json!({"link": true, "resolved": "packages/demo.pack"});
+    install(&p, json!({"node_modules/demo":link})).await;
+    let note = "node_modules/demo/user-note";
+    tokio_fs_ext::write(note, b"mine").await.unwrap();
+    let renamed = "node_modules/@scope/renamed/index.js";
+    let q = reopen(&p);
+    install(&q, json!({"node_modules/@scope/renamed":link})).await;
+    missing(&q, INDEX).await;
+    assert_eq!(q.read(renamed).await.unwrap().as_ref(), b"source");
+    install(&reopen(&q), json!({})).await;
+    q.fuse_fs().clear();
+    missing(&q, renamed).await;
+    assert_eq!(q.read(source).await.unwrap().as_ref(), b"source");
+    assert_eq!(q.read(note).await.unwrap().as_ref(), b"mine");
+}
+
+#[wasm_bindgen_test]
+async fn omit_preserves_an_alias_that_changed_hands() {
+    let p = setup("alias-reassigned", false).await;
+    p.create_dir_all("packages/demo").await.unwrap();
+    p.create_dir_all("packages/manual").await.unwrap();
+    p.write("packages/manual/index.js", b"mine").await.unwrap();
+    let mut plan = workspace();
+    plan["node_modules/demo"]["dev"] = json!(true);
+    install(&p, plan.clone()).await;
+    let new_link = format!("{}|dir\n", p.cwd().join("packages/manual").display());
+    p.write(DEMO_LINK, &new_link).await.unwrap();
+    let opts = opfs_project::InstallOptions {
+        omit: vec![opfs_project::OmitType::Dev],
+        ..Default::default()
+    };
+    reopen(&p).install(&lock(plan), &opts).await.unwrap();
+    assert_eq!(
+        tokio_fs_ext::read_to_string(DEMO_LINK).await.unwrap(),
+        new_link
+    );
+    assert_eq!(reopen(&p).read(INDEX).await.unwrap().as_ref(), b"mine");
+}
+
+#[wasm_bindgen_test]
+async fn reopened_workspace_routes_file_and_directory_operations_from_a_sibling() {
+    for relative in [false, true] {
+        let p = setup(&format!("reopen-{relative}"), relative).await;
+        let root = p.cwd();
+        enter_sibling(&p).await;
+        let q = reopen(&p);
+        let source = root.join("packages/demo");
+        let alias = root.join("node_modules/demo");
+        q.write(alias.join("index.js"), b"after").await.unwrap();
+        q.create_dir_all(alias.join("src/nested")).await.unwrap();
+        let extra = alias.join("src/nested/extra");
+        q.copy(alias.join("index.js"), &extra).await.unwrap();
+        assert_eq!(
+            tokio_fs_ext::read(source.join("index.js")).await.unwrap(),
+            b"after"
+        );
+        assert_eq!(
+            tokio_fs_ext::read(source.join("src/nested/extra"))
+                .await
+                .unwrap(),
+            b"after"
+        );
+        assert!(tokio_fs_ext::metadata(alias.join("src")).await.is_err());
+        reopen(&p).remove_file(extra).await.unwrap();
+        missing(&q, source.join("src/nested/extra")).await;
+        reopen(&p).remove_dir_all(alias.join("src")).await.unwrap();
+        assert!(tokio_fs_ext::metadata(source.join("src")).await.is_err());
+    }
+}
+
+#[wasm_bindgen_test]
+async fn reopened_relative_store_evicts_the_loaded_pack_or_its_parent() {
+    for directory in [false, true] {
+        let p = setup(&format!("reopen-store-{directory}"), true).await;
+        let base = p.cwd();
+        install_demo(&p).await;
+        let link = tokio_fs_ext::read_to_string(DEMO_LINK).await.unwrap();
+        let path = Path::new(link.trim());
+        let q = reopen(&p);
+        assert_eq!(q.read(INDEX).await.unwrap().as_ref(), b"1.0.0");
+        q.create_dir("app").await.unwrap();
+        q.set_cwd(base.join("app"));
+        if directory {
+            q.remove_dir_all(path.parent().unwrap()).await.unwrap();
+        } else {
+            q.remove_file(path).await.unwrap();
+        }
+        assert_eq!(
+            tokio_fs_ext::metadata(path).await.unwrap_err().kind(),
+            ErrorKind::NotFound
+        );
+        missing(&q, base.join(INDEX)).await;
+        q.fuse_fs().clear();
+        missing(&q, base.join(INDEX)).await;
+    }
+}
+
+#[wasm_bindgen_test]
+async fn file_in_an_upgraded_pack_hides_but_does_not_destroy_local_descendants() {
+    let p = setup("directory-to-file", false).await;
+    let old = archive(
+        &p,
+        "demo",
+        "1.0.0",
+        &[PackFile::new("package/src/index.js", b"old".to_vec())],
+    )
+    .await;
+    let new = archive(
+        &p,
+        "demo",
+        "2.0.0",
+        &[PackFile::new("package/src", b"new".to_vec())],
+    )
+    .await;
+    let dir = "node_modules/demo/src/local";
+    let note = "node_modules/demo/src/local/note";
+    install(&p, json!({"node_modules/demo": old})).await;
+    p.create_dir_all(dir).await.unwrap();
+    p.write(note, b"keep").await.unwrap();
+    install(&p, json!({"node_modules/demo": new})).await;
+    for _ in 0..2 {
+        assert!(p.metadata("node_modules/demo/src").await.unwrap().is_file());
+        assert_eq!(
+            p.read(note).await.unwrap_err().kind(),
+            ErrorKind::NotADirectory
+        );
+        assert_eq!(
+            p.metadata(note).await.unwrap_err().kind(),
+            ErrorKind::NotADirectory
+        );
+        assert_eq!(
+            p.read_dir(dir).await.unwrap_err().kind(),
+            ErrorKind::NotADirectory
+        );
+        p.fuse_fs().clear();
+    }
+    assert_eq!(tokio_fs_ext::read(note).await.unwrap(), b"keep");
+    install(&p, json!({"node_modules/demo": old})).await;
+    assert_eq!(p.read(note).await.unwrap().as_ref(), b"keep");
+}
+
+// Hold an exclusive handle outside the project's own file locks.
+async fn hold(path: &Path) -> web_sys::FileSystemSyncAccessHandle {
+    use wasm_bindgen::JsCast;
+    use wasm_bindgen_futures::JsFuture;
+    use web_sys::{FileSystemDirectoryHandle, FileSystemFileHandle, StorageManager};
+    let nav = js_sys::Reflect::get(&js_sys::global(), &"navigator".into()).unwrap();
+    let store: StorageManager = js_sys::Reflect::get(&nav, &"storage".into())
+        .unwrap()
+        .unchecked_into();
+    let mut dir: FileSystemDirectoryHandle = JsFuture::from(store.get_directory())
+        .await
+        .unwrap()
+        .unchecked_into();
+    for part in path.parent().unwrap().iter().filter(|x| *x != "/") {
+        dir = JsFuture::from(dir.get_directory_handle(part.to_str().unwrap()))
+            .await
+            .unwrap()
+            .unchecked_into();
+    }
+    let file: FileSystemFileHandle =
+        JsFuture::from(dir.get_file_handle(path.file_name().unwrap().to_str().unwrap()))
+            .await
+            .unwrap()
+            .unchecked_into();
+    JsFuture::from(file.create_sync_access_handle())
+        .await
+        .unwrap()
+        .unchecked_into()
+}
+
+async fn interrupted_install(rollback: bool) {
+    let p = setup(&format!("locked-publish-{rollback}"), false).await;
+    let old = install_demo(&p).await;
+    let new = package(&p, "demo", "2.0.0").await;
+    let helper = package(&p, "helper", "1.0.0").await;
+    let next = json!({"node_modules/demo": new, "node_modules/helper": helper});
+    let handle = hold(&p.cwd().join(DEMO_LINK)).await;
+    let result = p.install(&lock(next.clone()), &Default::default()).await;
+    handle.close();
+    assert!(result.is_err());
+    let q = reopen(&p);
+    // Prove the failure happened after a different link reached disk.
+    assert_eq!(q.read(ROOT).await.unwrap().as_ref(), b"1.0.0");
+    if rollback {
+        install(&q, json!({"node_modules/demo": old})).await;
+        q.fuse_fs().clear();
+        assert_eq!(q.read(INDEX).await.unwrap().as_ref(), b"1.0.0");
+        missing(&q, ROOT).await;
+    } else {
+        install(&q, next).await;
+        q.fuse_fs().clear();
+        assert_eq!(q.read(INDEX).await.unwrap().as_ref(), b"2.0.0");
+        assert_eq!(q.read(ROOT).await.unwrap().as_ref(), b"1.0.0");
+    }
+}
+
+#[wasm_bindgen_test]
+async fn locked_link_allows_rollback_to_the_last_complete_lockfile() {
+    interrupted_install(true).await;
+}
+
+#[wasm_bindgen_test]
+async fn locked_link_allows_retrying_the_new_lockfile() {
+    interrupted_install(false).await;
+}
+
+#[wasm_bindgen_test]
+async fn repeated_interrupted_publishes_preserve_only_reassigned_links() {
+    let p = setup("interrupted-twice", false).await;
+    let old = install_demo(&p).await;
+    let updated = package(&p, "demo", "2.0.0").await;
+    let helper = package(&p, "helper", "1.0.0").await;
+    p.create_dir_all("packages/demo").await.unwrap();
+    let alias = json!({"link": true, "resolved": "packages/demo"});
+    let first = lock(
+        json!({"node_modules/demo": updated, "node_modules/helper": helper, "node_modules/alias": alias}),
+    );
+    let second = lock(json!({"node_modules/demo": updated, "node_modules/another": helper}));
+    let handle = hold(&p.cwd().join(DEMO_LINK)).await;
+    let failure1 = p.install(&first, &Default::default()).await;
+    let failure2 = reopen(&p).install(&second, &Default::default()).await;
+    handle.close();
+    assert!(failure1.is_err() && failure2.is_err());
+    let q = reopen(&p);
+    assert_eq!(q.read(ROOT).await.unwrap().as_ref(), b"1.0.0");
+    assert_eq!(
+        q.read("node_modules/another/index.js")
+            .await
+            .unwrap()
+            .as_ref(),
+        b"1.0.0"
+    );
+    let manual = tokio_fs_ext::read(DEMO_LINK).await.unwrap();
+    q.write("node_modules/helper/fuse.link", &manual)
+        .await
+        .unwrap();
+    install(&q, json!({"node_modules/demo": old})).await;
+    q.fuse_fs().clear();
+    assert_eq!(
+        tokio_fs_ext::read("node_modules/helper/fuse.link")
+            .await
+            .unwrap(),
+        manual
+    );
+    missing(&q, "node_modules/another/index.js").await;
+    assert!(
+        tokio_fs_ext::metadata("node_modules/alias/fuse.link")
+            .await
+            .is_err()
+    );
+    assert!(q.metadata("packages/demo").await.unwrap().is_dir());
+}
+
+#[wasm_bindgen_test]
+async fn locked_inventory_prevents_changes_but_allows_an_unchanged_install() {
+    let p = setup("locked-inventory", false).await;
+    let old = install_demo(&p).await;
+    let path = p
+        .read_dir("stores/.opfs-project")
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|e| e.file_name().to_string_lossy().ends_with(".mounts-v2.json"))
+        .unwrap()
+        .path();
+    let helper = package(&p, "helper", "1.0.0").await;
+    let handle = hold(&path).await;
+    let unchanged = p
+        .install(&lock(json!({"node_modules/demo":old})), &Default::default())
+        .await;
+    let changed = p
+        .install(
+            &lock(json!({"node_modules/helper":helper})),
+            &Default::default(),
+        )
+        .await;
+    handle.close();
+    unchanged.unwrap();
+    assert!(changed.is_err());
+    let q = reopen(&p);
+    assert_eq!(q.read(INDEX).await.unwrap().as_ref(), b"1.0.0");
+    missing(&q, ROOT).await;
+    install(&q, json!({})).await;
+    missing(&q, INDEX).await;
+}
+
+#[wasm_bindgen_test]
+async fn empty_install_evicts_physical_workspace_children_removed_in_another_instance() {
+    let a = setup("both-drop", false).await;
+    prepare_workspace(&a).await;
+    let b = reopen(&a);
+    install(&b, json!({})).await;
+    missing(&b, WS_CHILD).await;
+    install(&a, json!({})).await;
+    missing(&a, WS_CHILD).await;
+    missing(&a, NESTED).await;
+}
+
+#[wasm_bindgen_test]
+async fn parent_and_child_can_retire_the_same_link_concurrently() {
+    let parent = setup("both-retire", false).await;
+    let root = parent.cwd();
+    prepare_workspace(&parent).await;
+    let child = reopen(&parent);
+    child.set_cwd(root.join("packages/demo"));
+    let helper = package(&child, "helper", "1.0.0").await;
+    install(&child, json!({"node_modules/helper": helper})).await;
+    let opts = Default::default();
+    let empty = lock(json!({}));
+    // Snapshot the child's cwd before the other install switches directories.
+    let mut pending = Box::pin(child.install(&empty, &opts));
+    assert!(futures::poll!(&mut pending).is_pending());
+    parent.set_cwd(&root);
+    let (a, b) = futures::join!(parent.install(&empty, &opts), pending);
+    a.unwrap();
+    b.unwrap();
+    missing(&reopen(&parent), WS_CHILD).await;
+}
+
+#[wasm_bindgen_test]
+async fn legacy_workspace_omit_checks_the_lockfile_target() {
+    for changed in [false, true] {
+        let p = setup(&format!("legacy-omit-{changed}"), false).await;
+        p.create_dir_all("packages/demo").await.unwrap();
+        p.write("packages/demo/index.js", b"before").await.unwrap();
+        let mut plan = workspace();
+        plan["node_modules/demo"]["dev"] = json!(true);
+        install(&p, plan.clone()).await;
+        p.remove_dir_all("stores/.opfs-project").await.unwrap();
+        if changed {
+            p.create_dir_all("packages/manual").await.unwrap();
+            p.write("packages/manual/index.js", b"mine").await.unwrap();
+            p.write(
+                DEMO_LINK,
+                format!("{}|dir\n", p.cwd().join("packages/manual").display()),
+            )
+            .await
+            .unwrap();
+        }
+        let opts = opfs_project::InstallOptions {
+            omit: vec![opfs_project::OmitType::Dev],
+            ..Default::default()
+        };
+        let q = reopen(&p);
+        q.install(&lock(plan), &opts).await.unwrap();
+        if changed {
+            assert_eq!(q.read(INDEX).await.unwrap().as_ref(), b"mine");
+        } else {
+            missing(&q, INDEX).await;
+        }
+        assert_eq!(
+            q.read("packages/demo/index.js").await.unwrap().as_ref(),
+            b"before"
+        );
+    }
+}
+
+#[wasm_bindgen_test]
+async fn reopened_legacy_store_is_read_only_even_from_an_ancestor() {
+    let p = setup("ancestor-store", true).await;
+    let root = p.cwd();
+    let dst = root.join("node_modules/legacy");
+    let store_dir = root.join("stores/legacy/-/legacy-1.0.0");
+    p.create_dir_all(&store_dir).await.unwrap();
+    p.write(store_dir.join("index.js"), b"store").await.unwrap();
+    p.create_dir_all(&dst).await.unwrap();
+    p.write(
+        dst.join("fuse.link"),
+        format!("{}|dir\n", store_dir.display()),
+    )
+    .await
+    .unwrap();
+    let q = reopen(&p);
+    q.set_cwd(root.parent().unwrap());
+    assert_eq!(
+        q.write(dst.join("index.js"), b"changed")
+            .await
+            .unwrap_err()
+            .kind(),
+        ErrorKind::PermissionDenied
+    );
+    assert_eq!(
+        tokio_fs_ext::read(store_dir.join("index.js"))
+            .await
+            .unwrap(),
+        b"store"
+    );
+}
+
+#[wasm_bindgen_test]
+async fn overwritten_pack_is_evicted_after_reopen_and_chdir() {
+    let p = setup("overwritten-pack", true).await;
+    let root = p.cwd();
+    install_demo(&p).await;
+    let target = tokio_fs_ext::read_to_string(DEMO_LINK).await.unwrap();
+    let q = reopen(&p);
+    assert_eq!(q.read(INDEX).await.unwrap().as_ref(), b"1.0.0");
+    q.create_dir("app").await.unwrap();
+    q.set_cwd(root.join("app"));
+    q.write(target.trim(), b"invalid archive").await.unwrap();
+    assert_eq!(
+        q.read(root.join(INDEX)).await.unwrap_err().kind(),
+        ErrorKind::InvalidData
+    );
+}
+
+#[wasm_bindgen_test]
+async fn cancelled_publish_releases_the_project_and_can_roll_back() {
+    use futures::future::{Either, select};
+    use std::time::Duration;
+    use wasmtimer::tokio::{sleep, timeout};
+
+    let p = setup("cancel-publish", false).await;
+    let old = install_demo(&p).await;
+    let helper = package(&p, "helper", "1.0.0").await;
+    let next = lock(json!({"node_modules/helper": helper}));
+    let opts = Default::default();
+    // Keep retirement of demo pending while the new link reaches disk.
+    let handle = hold(&p.cwd().join(DEMO_LINK)).await;
+    let visible = async {
+        let q = reopen(&p);
+        loop {
+            if let Ok(bytes) = q.read(ROOT).await
+                && bytes.as_ref() == b"1.0.0"
+            {
+                break;
+            }
+            q.fuse_fs().clear();
+            sleep(Duration::from_millis(1)).await;
+        }
+    };
+    let pending = Box::pin(p.install(&next, &opts));
+    match select(Box::pin(visible), pending).await {
+        Either::Left((_, pending)) => drop(pending),
+        Either::Right((result, _)) => panic!("install finished before cancellation: {result:?}"),
+    }
+    handle.close();
+    let q = reopen(&p);
+    timeout(
+        Duration::from_secs(5),
+        install(&q, json!({"node_modules/demo": old})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(q.read(INDEX).await.unwrap().as_ref(), b"1.0.0");
+    missing(&q, ROOT).await;
+}

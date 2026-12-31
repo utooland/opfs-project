@@ -35,6 +35,21 @@ const ROOT_EXTRA_FALSE: u64 = 1;
 const ROOT_EXTRA_TRUE: u64 = 2;
 const MAX_FUSE_LINK_DEPTH: usize = 8;
 
+// An upgrade may turn an archive directory into a file. Keep any local
+// extras on disk, but never let a fallback walk through that file.
+fn check_pack_parents(index: &CompactPackIndex, key: &str, path: &Path) -> Result<()> {
+    if key
+        .match_indices('/')
+        .any(|(end, _)| index.find_file(&key[..end]).is_some())
+    {
+        return Err(Error::new(
+            ErrorKind::NotADirectory,
+            format!("not a directory: {}", path.display()),
+        ));
+    }
+    Ok(())
+}
+
 /// Kind of external filesystem mutation passed to [`OpfsProject::invalidate_path`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MutationKind {
@@ -308,11 +323,11 @@ impl FuseFs {
             let mut affected_ancestors: HashSet<PathBuf> = HashSet::new();
             for dir in absent_dirs.iter().chain(evict_dirs.iter()) {
                 let mut cur = dir.parent();
-                while let Some(anc) = cur {
-                    if !affected_ancestors.insert(anc.to_path_buf()) {
+                while let Some(ancestor) = cur {
+                    if !affected_ancestors.insert(ancestor.to_path_buf()) {
                         break;
                     }
-                    cur = anc.parent();
+                    cur = ancestor.parent();
                 }
             }
 
@@ -351,18 +366,14 @@ impl FuseFs {
         }
     }
 
-    /// An earlier install in a different instance may already have removed the
-    /// child on disk. A directory walk alone cannot invalidate those cached links.
-    pub(crate) fn invalidate_obsolete_children(
-        &self,
-        nested_roots: &HashSet<PathBuf>,
-        active: &HashSet<PathBuf>,
-    ) {
+    /// Re-probe inactive links anywhere in this project, including physical
+    /// workspace children that another instance has already removed from both
+    /// disk and the inventory. This evicts cache entries only.
+    pub(crate) fn invalidate_inactive_links(&self, cwd: &Path, active: &HashSet<PathBuf>) {
         let mut links = self.state.links.lock();
         self.state.generation.fetch_add(1, Ordering::Release);
         links.retain(|key, _| {
-            let Some(dir) = key.parent() else { return true };
-            active.contains(dir) || !dir.ancestors().any(|p| nested_roots.contains(p))
+            !key.starts_with(cwd) || key.parent().is_some_and(|p| active.contains(p))
         });
     }
 
@@ -371,12 +382,10 @@ impl FuseFs {
         let is_pack = target_dir.extension().and_then(|s| s.to_str()) == Some("pack");
         self.create_fuse_link_with_hint(target_dir, dst, false, None, is_pack)
             .await
-            .map(|_| ())
     }
 
     /// Create a fuse link, optionally skipping the pre-write read on cold install
-    /// and seeding the known `root_has_extra` bit. Returns whether this replaced
-    /// a different mount, either on disk or in this instance's cache.
+    /// and seeding the known `root_has_extra` bit.
     ///
     /// Single-ownership invariant: `fuse.link` never deletes non-`fuse.link` files
     /// inside `dst`, preserving user-created files and nested `node_modules/`.
@@ -391,7 +400,7 @@ impl FuseFs {
         skip_existing_read: bool,
         root_has_extra: Option<bool>,
         is_pack: bool,
-    ) -> Result<bool> {
+    ) -> Result<()> {
         let normalized_dst = normalize_with_cwd(dst);
         let fuse_link_path = normalized_dst.join("fuse.link");
         let link = Arc::new(FuseLink {
@@ -399,19 +408,13 @@ impl FuseFs {
         });
         let link_content = format_fuse_link_content(target_dir, is_pack);
 
-        let mut replaced = false;
-        if skip_existing_read {
-            tokio_fs_ext::create_dir_all(&normalized_dst).await?;
-            tokio_fs_ext::write(&fuse_link_path, &link_content).await?;
+        let existing = if skip_existing_read {
+            None
         } else {
-            let existing = tokio_fs_ext::read(&fuse_link_path).await.ok();
-            if existing.is_none() {
-                tokio_fs_ext::create_dir_all(&normalized_dst).await?;
-            }
-            if existing.as_deref() != Some(link_content.as_bytes()) {
-                replaced = existing.is_some();
-                tokio_fs_ext::write(&fuse_link_path, &link_content).await?;
-            }
+            tokio_fs_ext::read(&fuse_link_path).await.ok()
+        };
+        if existing.as_deref() != Some(link_content.as_bytes()) {
+            pack::opfs_io::write_with_parents(&fuse_link_path, link_content.as_bytes()).await?;
         }
 
         let cached = Arc::new(CachedFuseLink::new(link, is_pack, root_has_extra));
@@ -425,11 +428,8 @@ impl FuseFs {
                 entry.mark_extra_change(ROOT_EXTRA_TRUE);
             }
         }
-        if let Some(LinkState::Present(prev)) = links.get(&fuse_link_path) {
-            replaced |= prev.is_pack != is_pack || prev.link.target_dir != target_dir;
-        }
         links.insert(fuse_link_path, LinkState::Present(cached));
-        Ok(replaced)
+        Ok(())
     }
 
     /// Try to read a file through fuse-link indirection.
@@ -522,11 +522,8 @@ impl FuseFs {
             let index = self.pack_cache.get_or_load_index(pack_path).await?;
             // A virtual file cannot be used as a physical directory, even by
             // create_dir_all or when an overlay directory already exists.
-            if rel_key
-                .match_indices('/')
-                .any(|(end, _)| index.find_file(&rel_key[..end]).is_some())
-                || (kind == MutationKind::Create && index.find_file(&rel_key).is_some())
-            {
+            check_pack_parents(&index, &rel_key, prepared)?;
+            if kind == MutationKind::Create && index.find_file(&rel_key).is_some() {
                 return Err(Error::new(
                     ErrorKind::NotADirectory,
                     format!("not a directory: {}", prepared.display()),
@@ -562,19 +559,10 @@ impl FuseFs {
 
         let target_dir = crate::path_util::lexical_normalize(&resolved.entry.link.target_dir);
         let hop_target = target_dir.join(&rel_key);
-        let is_workspace_target = {
-            let installs = self.installs.lock();
-            let registered = installs
-                .values()
-                .any(|paths| paths.workspaces.get(&resolved.fuse_dir) == Some(&target_dir));
-            (registered || (target_dir.starts_with(cwd) && target_dir != cwd))
-                && !target_dir.starts_with(store_root)
-                && !installs
-                    .values()
-                    .any(|paths| target_dir.starts_with(&paths.store))
-        };
-
-        if is_workspace_target {
+        if self
+            .is_workspace(&resolved.fuse_dir, &target_dir, cwd, store_root)
+            .await?
+        {
             return match Box::pin(self.resolve_mutation_target_inner(
                 &hop_target,
                 cwd,
@@ -611,6 +599,54 @@ impl FuseFs {
             Err(e) if e.kind() == ErrorKind::NotFound => Ok(MutationTarget::Direct),
             Err(e) => Err(e),
         }
+    }
+
+    async fn is_workspace(
+        &self,
+        dst: &Path,
+        target: &Path,
+        cwd: &Path,
+        configured_store: &Path,
+    ) -> Result<bool> {
+        {
+            let installs = self.installs.lock();
+            if target.starts_with(absolutize(configured_store, cwd))
+                || installs
+                    .values()
+                    .any(|paths| target.starts_with(&paths.store))
+            {
+                return Ok(false);
+            }
+            if installs
+                .values()
+                .any(|paths| paths.workspaces.get(dst).is_some_and(|path| path == target))
+            {
+                return Ok(true);
+            }
+        }
+        // A legacy directory may be inside the *previous* cwd's relative
+        // store even when both it and the alias are below today's cwd.
+        if crate::mounts::in_relative_store(dst, target, configured_store) {
+            return Ok(false);
+        }
+        if target.starts_with(cwd) && target != cwd {
+            return Ok(true);
+        }
+        let Some((root, store)) =
+            crate::mounts::workspace_owner(dst, target, configured_store).await?
+        else {
+            return Ok(false);
+        };
+        self.installs
+            .lock()
+            .entry(root)
+            .or_insert_with(|| InstallPaths {
+                store,
+                workspaces: HashMap::new(),
+            })
+            .workspaces
+            .insert(dst.to_owned(), target.to_owned());
+        Ok(true)
     }
 
     /// A removed store must not hide local extras at the mount. Only a missing
@@ -713,6 +749,7 @@ impl FuseFs {
                 format!("is a directory: {}", prepared.display()),
             ));
         }
+        check_pack_parents(&index, &rel_key, prepared)?;
         if !self
             .ensure_root_has_extra(&resolved.fuse_dir, &resolved.entry)
             .await
@@ -807,6 +844,7 @@ impl FuseFs {
                 ));
             }
             let Some(children) = index.dir_children(&rel_key) else {
+                check_pack_parents(&index, &rel_key, prepared)?;
                 if !self
                     .ensure_root_has_extra(&resolved.fuse_dir, &resolved.entry)
                     .await
@@ -956,6 +994,7 @@ impl FuseFs {
                 None,
             )));
         }
+        check_pack_parents(&index, &rel_key, prepared)?;
         if !self
             .ensure_root_has_extra(&resolved.fuse_dir, &resolved.entry)
             .await
@@ -1012,7 +1051,10 @@ impl FuseFs {
             || self.installs.lock().values().any(|paths| {
                 normalized_path.starts_with(&paths.store)
                     || paths.store.starts_with(normalized_path)
-            });
+            })
+            || self
+                .pack_cache
+                .tracks_path(normalized_path, kind == MutationKind::Remove);
         let mut bumped_generation = false;
         if kind == MutationKind::Remove || is_fuse_link_file {
             // Bump generation BEFORE locking caches to prevent stale loader writes.
@@ -1811,5 +1853,39 @@ mod tests {
         project.set_cwd(&prev_cwd);
         project.fuse_fs().clear();
         let _ = tokio_fs_ext::remove_dir_all(base).await;
+    }
+
+    #[wasm_bindgen_test]
+    async fn republish_after_another_worker_unlinks_cached_parent_directories() {
+        use wasm_bindgen_futures::JsFuture;
+
+        let cwd = Path::new("/test-cross-worker-republish");
+        let nm = cwd.join("node_modules");
+        let dst = nm.join("pkg");
+        let file = dst.join("fuse.link");
+        let target = cwd.join("one.pack");
+        let fs = FuseFs::new(8);
+        let _ = tokio_fs_ext::remove_dir_all(cwd).await;
+        fs.create_fuse_link(&target, &dst).await.unwrap();
+        // Direct browser calls leave tokio-fs-ext's cached handles intact,
+        // exactly as when a second worker retires the last package.
+        for cold in [true, false] {
+            for path in [&file, &dst, &nm] {
+                let dir = pack::opfs_io::open_dir_handle(path.parent().unwrap(), false, false)
+                    .await
+                    .unwrap();
+                JsFuture::from(dir.remove_entry(path.file_name().unwrap().to_str().unwrap()))
+                    .await
+                    .unwrap();
+            }
+            fs.create_fuse_link_with_hint(&target, &dst, cold, None, true)
+                .await
+                .unwrap();
+            assert_eq!(
+                tokio_fs_ext::read_to_string(&file).await.unwrap(),
+                format!("{}\n", target.display())
+            );
+        }
+        let _ = tokio_fs_ext::remove_dir_all(cwd).await;
     }
 }
