@@ -701,9 +701,14 @@ impl FuseFs {
         store_root: &Path,
         kind: MutationKind,
     ) {
-        if kind == MutationKind::Remove {
+        let is_fuse_link_file = normalized_path
+            .file_name()
+            .is_some_and(|name| name == "fuse.link");
+        let mut bumped_generation = false;
+        if kind == MutationKind::Remove || is_fuse_link_file {
             // Bump generation BEFORE locking caches to prevent stale loader writes.
             self.state.generation.fetch_add(1, Ordering::Release);
+            bumped_generation = true;
         }
 
         if normalized_path.starts_with(store_root) {
@@ -713,12 +718,14 @@ impl FuseFs {
         }
 
         {
+            let mut invalidated_link = false;
             let mut links = self.state.links.lock();
             links.retain(|fuse_link_path, state| {
                 let Some(fuse_dir) = fuse_link_path.parent() else {
                     return true;
                 };
                 if fuse_link_path == normalized_path || fuse_dir.starts_with(normalized_path) {
+                    invalidated_link = true;
                     return false;
                 }
                 match state {
@@ -733,11 +740,20 @@ impl FuseFs {
                     LinkState::Absent => match kind {
                         MutationKind::Remove => false,
                         MutationKind::Write | MutationKind::Create => {
-                            !fuse_link_path.starts_with(normalized_path)
+                            let keep = !fuse_link_path.starts_with(normalized_path);
+                            if !keep {
+                                invalidated_link = true;
+                            }
+                            keep
                         }
                     },
                 }
             });
+            if invalidated_link && !bumped_generation {
+                // Bump while holding `links` so any in-flight `read_fuse_link` that
+                // acquires `links` afterwards observes the newer generation.
+                self.state.generation.fetch_add(1, Ordering::Release);
+            }
         }
 
         if kind == MutationKind::Remove {
@@ -838,6 +854,27 @@ impl FuseFs {
             let state_arc = Arc::clone(&self.state);
             let key = fuse_link_path.to_path_buf();
             let fut: LocalBoxFuture<'static, SharedLinkResult> = async move {
+                struct LinkFlightGuard {
+                    key: PathBuf,
+                    start_gen: u64,
+                }
+                impl Drop for LinkFlightGuard {
+                    fn drop(&mut self) {
+                        LINK_IN_FLIGHT.with(|flight| {
+                            let mut fm = flight.borrow_mut();
+                            if let Some((g, _)) = fm.get(&self.key)
+                                && *g == self.start_gen
+                            {
+                                fm.remove(&self.key);
+                            }
+                        });
+                    }
+                }
+                let _flight_guard = LinkFlightGuard {
+                    key: key.clone(),
+                    start_gen,
+                };
+
                 #[cfg(test)]
                 state_arc.link_disk_reads.fetch_add(1, Ordering::Relaxed);
 
@@ -858,12 +895,13 @@ impl FuseFs {
                     }
                 };
 
-                if let Some(ref entry) = resolved {
+                let mut winning = resolved;
+                if let Some(ref entry) = winning {
                     let mut links = state_arc.links.lock();
                     if state_arc.generation.load(Ordering::Acquire) == start_gen {
                         match links.get(&key) {
                             Some(LinkState::Present(existing)) => {
-                                return Some(Arc::clone(existing));
+                                winning = Some(Arc::clone(existing));
                             }
                             Some(LinkState::Absent) | None => {
                                 links.insert(key.clone(), LinkState::Present(Arc::clone(entry)));
@@ -872,15 +910,7 @@ impl FuseFs {
                     }
                 }
 
-                LINK_IN_FLIGHT.with(|flight| {
-                    let mut fm = flight.borrow_mut();
-                    if let Some((g, _)) = fm.get(&key)
-                        && *g == start_gen
-                    {
-                        fm.remove(&key);
-                    }
-                });
-                resolved
+                winning
             }
             .boxed_local();
 
@@ -1243,6 +1273,91 @@ mod tests {
         assert_eq!(file_err.kind(), ErrorKind::NotADirectory);
 
         fs.clear();
+        let _ = tokio_fs_ext::remove_dir_all(base).await;
+    }
+
+    #[wasm_bindgen_test]
+    async fn test_read_fuse_link_interleaving_does_not_leak_in_flight_on_rewrite() {
+        use crate::config::Config;
+        use crate::project::OpfsProject;
+        use std::task::Poll;
+
+        let base = Path::new("/test_fuse_link_flight_leak");
+        let _ = tokio_fs_ext::remove_dir_all(base).await;
+        let cwd = base.join("proj");
+        let old_dir = cwd.join("packages/old");
+        let new_dir = cwd.join("packages/new");
+        let demo_dir = cwd.join("node_modules/demo");
+        let link_path = demo_dir.join("fuse.link");
+
+        tokio_fs_ext::create_dir_all(&old_dir).await.unwrap();
+        tokio_fs_ext::create_dir_all(&new_dir).await.unwrap();
+        tokio_fs_ext::create_dir_all(&demo_dir).await.unwrap();
+        tokio_fs_ext::write(old_dir.join("index.js"), b"old")
+            .await
+            .unwrap();
+        tokio_fs_ext::write(new_dir.join("index.js"), b"new")
+            .await
+            .unwrap();
+        tokio_fs_ext::write(&link_path, format!("{}|dir\n", old_dir.display()))
+            .await
+            .unwrap();
+
+        let project = OpfsProject::new(Config {
+            store_root: base.join("stores"),
+            ..Config::default()
+        });
+        let prev_cwd = project.cwd();
+        project.set_cwd(&cwd);
+
+        // 1. Start reading while link cache is cold, poll once to enter LINK_IN_FLIGHT.
+        let mut read_fut = Box::pin(project.read("node_modules/demo/index.js"));
+        assert!(matches!(futures::poll!(read_fut.as_mut()), Poll::Pending));
+
+        // 2. Warm the link cache for the same target at the same generation, then finish read.
+        project.fuse_fs().warm_link_cache(&demo_dir, &old_dir);
+        let first = read_fut.await.unwrap();
+        assert_eq!(&first[..], b"old");
+
+        // 3. Rewrite fuse.link to point at `new_dir`. Next read must immediately observe `new`
+        // without needing a manual `clear()`.
+        project
+            .write(
+                "node_modules/demo/fuse.link",
+                format!("{}|dir\n", new_dir.display()),
+            )
+            .await
+            .unwrap();
+        let second = project.read("node_modules/demo/index.js").await.unwrap();
+        assert_eq!(&second[..], b"new");
+
+        // 4. Verify an in-flight probe racing with a fuse.link write invalidation
+        // cannot populate stale cache state, and concurrent read + write converges.
+        project.fuse_fs().clear();
+        let mut racing_fut = Box::pin(project.read("node_modules/demo/index.js"));
+        assert!(matches!(futures::poll!(racing_fut.as_mut()), Poll::Pending));
+        project.invalidate_path("node_modules/demo/fuse.link", MutationKind::Write);
+        let _ = racing_fut.await;
+        assert_eq!(
+            cached_target(project.fuse_fs(), &link_path),
+            None,
+            "stale in-flight fuse.link probe must not repopulate cache after generation bump"
+        );
+
+        let (_r, w) = futures::future::join(
+            project.read("node_modules/demo/index.js"),
+            project.write(
+                "node_modules/demo/fuse.link",
+                format!("{}|dir\n", old_dir.display()),
+            ),
+        )
+        .await;
+        w.unwrap();
+        let after_race = project.read("node_modules/demo/index.js").await.unwrap();
+        assert_eq!(&after_race[..], b"old");
+
+        project.set_cwd(&prev_cwd);
+        project.fuse_fs().clear();
         let _ = tokio_fs_ext::remove_dir_all(base).await;
     }
 }
