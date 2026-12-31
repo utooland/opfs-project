@@ -5,29 +5,27 @@ A Rust library for managing npm-style projects on the Origin Private File System
 ## Features
 
 - **Struct-based API** — all state owned by `OpfsProject` (config, caches, store)
-- **Fuse links** — `fuse.link` files map `node_modules/<pkg>/` to extracted directories in the store
-- **Content-addressable store** — tgz files stored by integrity hash (SHA-512 / SHA-1)
-- **Streaming extraction** — tgz packages extracted to disk during install via `GzDecoder` + `tar::Archive` (no full decompressed buffer in memory)
-- **Skip-if-extracted** — re-installs skip already-extracted packages
-- **Async I/O** — all file operations are async via `tokio-fs-ext`
+- **Fuse links** — `fuse.link` files map `node_modules/<pkg>/` to packs, workspaces or legacy directories
+- **Streaming extraction** — the installer streams each tgz into an indexed `.pack` archive
+- **Reuse** — re-installs can reuse validated packs and migrate verified legacy tgz files
+- **Async I/O** — project methods expose the same virtual paths for reads, listings and metadata
 
 ## Architecture
 
 ```
 OpfsProject
 ├── Config         — store root, cache budgets
-├── FuseFs         — fuse-link resolution + tgz extraction
-│   └── link_cache — PathBuf → Arc<FuseLink> (LRU)
-└── Store          — download, verify (sha512/sha1), save tgz
+├── FuseFs         — link resolution, pack indexes and file caches
+└── Store          — package storage paths, downloads and integrity checks
 ```
 
 ### Read path
 
 ```
 read("node_modules/pkg/index.js")
-  → locate_fuse_link_file()       zero-alloc path walk
-  → read_fuse_link()              cache hit: Arc::clone (no IO)
-  → tokio_fs_ext::read(dir/relative)  plain filesystem read
+  → find the nearest mounted package
+  → look up index.js in its pack or resolve a directory link
+  → read the file bytes, falling back to local additions when appropriate
 ```
 
 ## Usage
@@ -64,11 +62,26 @@ On warm installs, archives larger than 32 KiB defer payload verification to
 individual file reads. If a read detects a persistent CRC mismatch, it evicts
 the damaged pack and returns an error. Reinstall before retrying that read.
 
+## Updating dependencies
+
+Pass the complete lockfile to `install`. A package that disappears from the
+lockfile, including a nested dependency hoisted to the root, can lose its old
+mount. The installer stores the registry mount paths and their pack targets in
+`<store_root>/.opfs-project/<project-id>.mounts-v1.json`. The project ID is
+derived from the working directory at the start of the install. Projects that
+share a store keep separate records.
+
+The installer prepares the archives before changing the mounts. A download
+failure leaves the previous links in place. A later error while publishing
+links can leave a partial update. Retry the install with the complete lockfile.
+When retiring a previously recorded registry link, the installer checks that
+it still points to the recorded pack. User files alongside the link are kept.
+
 ## Configuration
 
 | Field | Default | Description |
 |-------|---------|-------------|
-| `store_root` | `/stores` | Root directory for tgz store |
+| `store_root` | `/stores` | Pack store, resolved relative to the install working directory if needed |
 | `fuse_cache_max_entries` | 10,000 | Fuse-link path cache capacity |
 | `max_concurrent_downloads` | 20 | Parallel HTTP downloads |
 | `download_retries` | 3 | Retry count for failed downloads |

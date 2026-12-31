@@ -218,10 +218,19 @@ struct FuseLinksState {
 
 // ── FuseFs ───────────────────────────────────────────────────────────────
 
+// Paths accepted by the most recent successful install at each project root.
+// They survive cache eviction. A different target at the same mount point
+// does not inherit workspace write routing.
+struct InstallPaths {
+    store: PathBuf,
+    workspaces: HashMap<PathBuf, PathBuf>,
+}
+
 /// Fuse-link aware filesystem overlay.
 pub struct FuseFs {
     state: Arc<FuseLinksState>,
     pack_cache: Arc<PackCache>,
+    installs: Mutex<HashMap<PathBuf, InstallPaths>>,
     #[cfg(test)]
     extra_probe_count: AtomicUsize,
 }
@@ -240,6 +249,7 @@ impl FuseFs {
                 DEFAULT_PACK_INDEX_CACHE_MAX_BYTES,
                 DEFAULT_SMALL_PACK_CACHE_MAX_BYTES,
             )),
+            installs: Mutex::new(HashMap::new()),
             #[cfg(test)]
             extra_probe_count: AtomicUsize::new(0),
         }
@@ -251,6 +261,19 @@ impl FuseFs {
 
     pub(crate) fn evict_pack(&self, pack_path: &Path) {
         self.pack_cache.evict_prefix(pack_path);
+    }
+
+    pub(crate) fn record_install(
+        &self,
+        root: &Path,
+        store: &Path,
+        workspaces: impl Iterator<Item = (PathBuf, PathBuf)>,
+    ) {
+        let paths = InstallPaths {
+            store: store.to_owned(),
+            workspaces: workspaces.collect(),
+        };
+        self.installs.lock().insert(root.to_owned(), paths);
     }
 
     /// Invalidate omitted `fuse.link` directories in one lock pass.
@@ -491,12 +514,27 @@ impl FuseFs {
         }
 
         if resolved.entry.is_pack {
-            // Directory operations and removals affect only the physical overlay.
-            if kind != MutationKind::Write {
+            // Removing an overlay must remain possible without the archive.
+            if kind == MutationKind::Remove {
                 return Ok(MutationTarget::Direct);
             }
             let pack_path = &resolved.entry.link.target_dir;
             let index = self.pack_cache.get_or_load_index(pack_path).await?;
+            // A virtual file cannot be used as a physical directory, even by
+            // create_dir_all or when an overlay directory already exists.
+            if rel_key
+                .match_indices('/')
+                .any(|(end, _)| index.find_file(&rel_key[..end]).is_some())
+                || (kind == MutationKind::Create && index.find_file(&rel_key).is_some())
+            {
+                return Err(Error::new(
+                    ErrorKind::NotADirectory,
+                    format!("not a directory: {}", prepared.display()),
+                ));
+            }
+            if kind == MutationKind::Create {
+                return Ok(MutationTarget::Direct);
+            }
             if index.has_dir(&rel_key) {
                 return Err(Error::new(
                     ErrorKind::IsADirectory,
@@ -524,8 +562,17 @@ impl FuseFs {
 
         let target_dir = crate::path_util::lexical_normalize(&resolved.entry.link.target_dir);
         let hop_target = target_dir.join(&rel_key);
-        let is_workspace_target =
-            target_dir.starts_with(cwd) && target_dir != cwd && !target_dir.starts_with(store_root);
+        let is_workspace_target = {
+            let installs = self.installs.lock();
+            let registered = installs
+                .values()
+                .any(|paths| paths.workspaces.get(&resolved.fuse_dir) == Some(&target_dir));
+            (registered || (target_dir.starts_with(cwd) && target_dir != cwd))
+                && !target_dir.starts_with(store_root)
+                && !installs
+                    .values()
+                    .any(|paths| target_dir.starts_with(&paths.store))
+        };
 
         if is_workspace_target {
             return match Box::pin(self.resolve_mutation_target_inner(
@@ -958,8 +1005,14 @@ impl FuseFs {
         let is_fuse_link_file = normalized_path
             .file_name()
             .is_some_and(|name| name == "fuse.link");
-        let touches_store =
-            normalized_path.starts_with(store_root) || store_root.starts_with(normalized_path);
+        // A relative store resolves at installation time. Once cwd moves, an
+        // absolute deletion must still evict pack data under the previous root.
+        let touches_store = normalized_path.starts_with(store_root)
+            || store_root.starts_with(normalized_path)
+            || self.installs.lock().values().any(|paths| {
+                normalized_path.starts_with(&paths.store)
+                    || paths.store.starts_with(normalized_path)
+            });
         let mut bumped_generation = false;
         if kind == MutationKind::Remove || is_fuse_link_file {
             // Bump generation BEFORE locking caches to prevent stale loader writes.
@@ -967,10 +1020,8 @@ impl FuseFs {
             bumped_generation = true;
         }
 
-        if normalized_path.starts_with(store_root) {
+        if touches_store {
             self.pack_cache.evict_prefix(normalized_path);
-        } else if store_root.starts_with(normalized_path) {
-            self.pack_cache.evict_prefix(store_root);
         }
 
         let mut invalidated_link = false;

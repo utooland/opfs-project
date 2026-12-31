@@ -4,7 +4,7 @@
 //! `ByteBudgetSemaphore` (zero `mem::forget` Arc leak, zero recursive WASM drop
 //! stack overflow) to soft-bound in-flight downloaded `.tgz` + staging memory.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -362,6 +362,7 @@ async fn collect_obsolete_nested_link_dirs(
     active: &HashSet<PathBuf>,
     cwd: &Path,
     store_root: &Path,
+    workspaces: &[WorkspaceLink],
 ) -> Result<Vec<PathBuf>, OpfsError> {
     use std::io::ErrorKind;
 
@@ -400,10 +401,11 @@ async fn collect_obsolete_nested_link_dirs(
                             continue;
                         };
                         let target = absolutize(&link.target_dir, cwd);
+                        // Old stores can hold extracted directories inside this
+                        // project. A path prefix alone does not establish ownership.
                         let workspace = !is_pack
-                            && link.target_dir.has_root()
-                            && target != cwd
-                            && target.starts_with(cwd);
+                            && content.trim_end().ends_with("|dir")
+                            && workspaces.iter().any(|ws| ws.target_abs == target);
                         if !target.starts_with(store_root) && !workspace {
                             continue;
                         }
@@ -547,6 +549,60 @@ async fn prune_omitted_targets(
     prune_link_dirs(fuse, cwd, dirs, is_cold_root_nm).await
 }
 
+// Only retain registry links published by this project and store. A lockfile
+// can drop or hoist a dependency without changing the parent pack at all.
+type RegistryMounts = BTreeMap<String, PathBuf>;
+
+fn mounts_path(store: &Path, cwd: &Path) -> PathBuf {
+    use sha2::{Digest, Sha256};
+    let id = Sha256::digest(cwd.as_os_str().as_encoded_bytes());
+    store
+        .join(".opfs-project")
+        .join(format!("{id:x}.mounts-v1.json"))
+}
+
+async fn load_mounts(path: &Path) -> std::io::Result<Option<RegistryMounts>> {
+    match tokio_fs_ext::read(path).await {
+        Ok(bytes) => Ok(serde_json::from_slice(&bytes).ok()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+async fn retired_mounts(
+    previous: &RegistryMounts,
+    active: &HashSet<PathBuf>,
+    store: &Path,
+    cwd: &Path,
+) -> std::io::Result<Vec<PathBuf>> {
+    let mut retired = Vec::new();
+    for (name, old_target) in previous {
+        if !is_valid_lockfile_target(name) || !lexical_normalize(old_target).starts_with(store) {
+            continue;
+        }
+        let dst = absolutize(Path::new(name), cwd);
+        if active.contains(&dst) {
+            continue;
+        }
+        // A user or another project may have reassigned this location.
+        match tokio_fs_ext::read_to_string(dst.join("fuse.link")).await {
+            Ok(content) => {
+                if matches!(FuseLink::parse_with_kind(&content), Some((link,true)) if &link.target_dir == old_target)
+                {
+                    retired.push(dst);
+                }
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidData
+                ) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(retired)
+}
+
 // ── public entry point ───────────────────────────────────────────────────
 
 /// Install all packages from a lock file into immutable `.pack` archives.
@@ -560,10 +616,6 @@ pub(crate) async fn install(
     let cwd = lexical_normalize(&ctx.cwd);
     let store = &store.at_cwd(&cwd);
     let plan = build_install_plan(lock, &opts.omit, &cwd)?;
-    if plan.groups.is_empty() && plan.workspace_links.is_empty() && plan.omitted_targets.is_empty()
-    {
-        return Ok(());
-    }
 
     // Fail fast on missing or non-directory workspace link targets before pruning
     // existing packages or starting downloads.
@@ -598,6 +650,53 @@ pub(crate) async fn install(
         tokio_fs_ext::metadata(store.root()).await,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound
     );
+
+    let download_sem = Semaphore::new(max_downloads);
+    let extract_sem = Semaphore::new(max_extracts);
+    let byte_budget = ByteBudgetSemaphore::new(ctx.max_in_flight_bytes);
+
+    let results: Vec<_> = stream::iter(plan.groups.into_values().map(|group| {
+        let download_sem = &download_sem;
+        let extract_sem = &extract_sem;
+        let byte_budget = &byte_budget;
+        let cwd = &cwd;
+        async move {
+            prepare_package_group(
+                store,
+                fuse,
+                cwd,
+                download_sem,
+                extract_sem,
+                byte_budget,
+                is_cold_store,
+                group,
+            )
+            .await
+        }
+    }))
+    .buffer_unordered(pipeline_concurrency)
+    .collect()
+    .await;
+
+    // Wait for every download, migration and pack write to succeed before
+    // publishing any new mounts. A failed install must keep the previous
+    // workspace children and leave replacements detectable on the next retry.
+    let ready = results.into_iter().collect::<Result<Vec<_>, _>>()?;
+    let record_path = mounts_path(store.root(), &cwd);
+    let previous = if is_cold_store {
+        None
+    } else {
+        load_mounts(&record_path).await?
+    };
+    let current: RegistryMounts = ready
+        .iter()
+        .flat_map(|(group, path)| {
+            group
+                .target_paths
+                .iter()
+                .map(move |dst| (dst.clone(), path.clone()))
+        })
+        .collect();
 
     prune_omitted_targets(
         fuse,
@@ -634,48 +733,40 @@ pub(crate) async fn install(
         .map_err(|e| OpfsError::Other(format!("workspace link for {}: {e}", link.target_path)))?;
     }
 
-    let download_sem = Semaphore::new(max_downloads);
-    let extract_sem = Semaphore::new(max_extracts);
-    let byte_budget = ByteBudgetSemaphore::new(ctx.max_in_flight_bytes);
-    let nested_parents = &plan.nested_parent_abs;
-
-    let results: Vec<_> = stream::iter(plan.groups.into_values().map(|group| {
-        let download_sem = &download_sem;
-        let extract_sem = &extract_sem;
-        let byte_budget = &byte_budget;
-        let cwd = &cwd;
-        async move {
-            install_package_group_to_pack(
-                store,
-                fuse,
-                cwd,
-                download_sem,
-                extract_sem,
-                byte_budget,
-                is_cold_node_modules,
-                is_cold_store,
-                nested_parents,
-                group,
-            )
-            .await
-        }
+    let linked: Vec<_> = stream::iter(ready.iter().map(|(group, path)| {
+        create_fuse_links(
+            fuse,
+            &cwd,
+            group,
+            path,
+            is_cold_node_modules,
+            &plan.nested_parent_abs,
+        )
     }))
     .buffer_unordered(pipeline_concurrency)
     .collect()
     .await;
 
-    let mut first_error: Option<OpfsError> = None;
-    for result in results {
-        match result {
-            Ok(replaced) => nested_roots.extend(replaced),
-            Err(e) if first_error.is_none() => first_error = Some(e),
-            Err(_) => {}
-        }
+    for result in linked {
+        nested_roots.extend(result?);
+    }
+
+    // Drop cached mounts even if a different worker already removed the files.
+    fuse.invalidate_obsolete_children(&HashSet::from([root_nm.clone()]), &plan.active_abs_targets);
+    if let Some(prior) = &previous {
+        let retired = retired_mounts(prior, &plan.active_abs_targets, store.root(), &cwd).await?;
+        prune_link_dirs(fuse, &cwd, retired, is_cold_node_modules).await?;
+    } else if !is_cold_node_modules {
+        // First upgrade from an installation without a record. Inspect only
+        // descendants of active registry packages, never unknown root packages.
+        nested_roots.extend(
+            current
+                .keys()
+                .map(|name| cwd.join(name).join("node_modules")),
+        );
     }
 
     // A replacement can bundle a dependency that used to have its own mount.
-    // Reuse the existing link comparison so unchanged registry packages incur
-    // no extra OPFS probes. Keep all active links and all non-link user files.
     if !nested_roots.is_empty() {
         fuse.invalidate_obsolete_children(&nested_roots, &plan.active_abs_targets);
         if is_cold_node_modules {
@@ -686,15 +777,29 @@ pub(crate) async fn install(
             &plan.active_abs_targets,
             &cwd,
             store.root(),
+            &plan.workspace_links,
         )
         .await?;
         prune_link_dirs(fuse, &cwd, obsolete, false).await?;
     }
 
-    if let Some(e) = first_error {
-        return Err(e);
+    if !current.is_empty() && previous.as_ref() != Some(&current) {
+        let bytes = serde_json::to_vec(&current).map_err(std::io::Error::other)?;
+        tokio_fs_ext::create_dir_all(store.root().join(".opfs-project")).await?;
+        tokio_fs_ext::write(&record_path, &bytes).await?;
+    } else if current.is_empty() && previous.is_some() {
+        match tokio_fs_ext::remove_file(&record_path).await {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+            _ => {}
+        }
     }
-
+    fuse.record_install(
+        &cwd,
+        store.root(),
+        plan.workspace_links
+            .into_iter()
+            .map(|ws| (ws.dst, ws.target_abs)),
+    );
     Ok(())
 }
 
@@ -842,18 +947,16 @@ async fn try_migrate_legacy_tgz(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn install_package_group_to_pack(
+async fn prepare_package_group(
     store: &Store,
     fuse: &FuseFs,
     cwd: &Path,
     download_sem: &Semaphore,
     extract_sem: &Semaphore,
     byte_budget: &ByteBudgetSemaphore,
-    is_cold_node_modules: bool,
     is_cold_store: bool,
-    nested_parents: &HashSet<PathBuf>,
     group: PackageGroup,
-) -> Result<Vec<PathBuf>, OpfsError> {
+) -> Result<(PackageGroup, PathBuf), OpfsError> {
     let expected_fp =
         archive::integrity_fingerprint(group.integrity.as_deref(), group.shasum.as_deref());
     let has_hash = expected_fp != "none";
@@ -1051,15 +1154,7 @@ async fn install_package_group_to_pack(
         }
     };
 
-    create_fuse_links(
-        fuse,
-        cwd,
-        &group,
-        &final_pack_path,
-        is_cold_node_modules,
-        nested_parents,
-    )
-    .await
+    Ok((group, final_pack_path))
 }
 
 async fn create_fuse_links(
