@@ -327,15 +327,32 @@ impl FuseFs {
         }
     }
 
+    /// An earlier install in a different instance may already have removed the
+    /// child on disk. A directory walk alone cannot invalidate those cached links.
+    pub(crate) fn invalidate_obsolete_children(
+        &self,
+        nested_roots: &HashSet<PathBuf>,
+        active: &HashSet<PathBuf>,
+    ) {
+        let mut links = self.state.links.lock();
+        self.state.generation.fetch_add(1, Ordering::Release);
+        links.retain(|key, _| {
+            let Some(dir) = key.parent() else { return true };
+            active.contains(dir) || !dir.ancestors().any(|p| nested_roots.contains(p))
+        });
+    }
+
     /// Create a fuse link: write `fuse.link` under `dst` pointing to `target_dir`.
     pub async fn create_fuse_link(&self, target_dir: &Path, dst: &Path) -> Result<()> {
         let is_pack = target_dir.extension().and_then(|s| s.to_str()) == Some("pack");
         self.create_fuse_link_with_hint(target_dir, dst, false, None, is_pack)
             .await
+            .map(|_| ())
     }
 
     /// Create a fuse link, optionally skipping the pre-write read on cold install
-    /// and seeding the known `root_has_extra` bit.
+    /// and seeding the known `root_has_extra` bit. Returns whether this replaced
+    /// a different mount, either on disk or in this instance's cache.
     ///
     /// Single-ownership invariant: `fuse.link` never deletes non-`fuse.link` files
     /// inside `dst`, preserving user-created files and nested `node_modules/`.
@@ -350,7 +367,7 @@ impl FuseFs {
         skip_existing_read: bool,
         root_has_extra: Option<bool>,
         is_pack: bool,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let normalized_dst = normalize_with_cwd(dst);
         let fuse_link_path = normalized_dst.join("fuse.link");
         let link = Arc::new(FuseLink {
@@ -358,6 +375,7 @@ impl FuseFs {
         });
         let link_content = format_fuse_link_content(target_dir, is_pack);
 
+        let mut replaced = false;
         if skip_existing_read {
             tokio_fs_ext::create_dir_all(&normalized_dst).await?;
             tokio_fs_ext::write(&fuse_link_path, &link_content).await?;
@@ -367,6 +385,7 @@ impl FuseFs {
                 tokio_fs_ext::create_dir_all(&normalized_dst).await?;
             }
             if existing.as_deref() != Some(link_content.as_bytes()) {
+                replaced = existing.is_some();
                 tokio_fs_ext::write(&fuse_link_path, &link_content).await?;
             }
         }
@@ -382,8 +401,11 @@ impl FuseFs {
                 entry.mark_extra_change(ROOT_EXTRA_TRUE);
             }
         }
+        if let Some(LinkState::Present(prev)) = links.get(&fuse_link_path) {
+            replaced |= prev.is_pack != is_pack || prev.link.target_dir != target_dir;
+        }
         links.insert(fuse_link_path, LinkState::Present(cached));
-        Ok(())
+        Ok(replaced)
     }
 
     /// Try to read a file through fuse-link indirection.

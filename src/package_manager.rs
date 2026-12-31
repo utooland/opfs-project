@@ -15,7 +15,7 @@ use tokio::sync::Semaphore;
 
 use crate::archive;
 use crate::error::OpfsError;
-use crate::fuse_fs::FuseFs;
+use crate::fuse_fs::{FuseFs, FuseLink};
 use crate::pack::{self, PackWriteError};
 use crate::package_lock::{LockPackage, PackageLock};
 use crate::path_util::{
@@ -358,51 +358,66 @@ async fn try_remove_empty_parent_dirs(cwd: &Path, start: &Path) {
 }
 
 async fn collect_obsolete_nested_link_dirs(
-    pkg_dst: &Path,
-    active_abs_targets: &HashSet<PathBuf>,
-    out: &mut Vec<PathBuf>,
-) {
-    let mut stack = vec![pkg_dst.join("node_modules")];
-    while let Some(nm_dir) = stack.pop() {
-        let Ok(stream) = tokio_fs_ext::read_dir(&nm_dir).await else {
+    nested_roots: HashSet<PathBuf>,
+    active: &HashSet<PathBuf>,
+    cwd: &Path,
+    store_root: &Path,
+) -> Result<Vec<PathBuf>, OpfsError> {
+    use std::io::ErrorKind;
+
+    let mut out = Vec::new();
+    let mut stack: Vec<_> = nested_roots.into_iter().collect();
+    let mut visited = HashSet::new();
+    while let Some(dir) = stack.pop() {
+        if !visited.insert(dir.clone()) {
             continue;
-        };
-        let Ok(entries): std::io::Result<Vec<_>> = stream.collect() else {
-            continue;
+        }
+        let entries = match tokio_fs_ext::read_dir(&dir).await {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            Err(e) => return Err(e.into()),
         };
         for entry in entries {
-            if entry.file_type().ok().is_none_or(|ft| !ft.is_dir()) {
+            let entry = entry?;
+            if !entry.file_type()?.is_dir() {
                 continue;
             }
             let name = entry.file_name();
-            let name_lossy = name.to_string_lossy();
-            if name_lossy.starts_with('@') {
-                let scope_dir = nm_dir.join(&name);
-                let Ok(scope_stream) = tokio_fs_ext::read_dir(&scope_dir).await else {
-                    continue;
-                };
-                let Ok(scope_entries): std::io::Result<Vec<_>> = scope_stream.collect() else {
-                    continue;
-                };
-                for sub in scope_entries {
-                    if sub.file_type().ok().is_none_or(|ft| !ft.is_dir()) {
-                        continue;
+            if name == "fuse.link" || name == "node_modules" {
+                continue;
+            }
+            let package = dir.join(&name);
+            if dir.ends_with("node_modules") && name.to_string_lossy().starts_with('@') {
+                stack.push(package);
+                continue;
+            }
+            if !active.contains(&package) {
+                // In a real workspace there can be other stores and ordinary
+                // user directories. Never remove an unrelated link or follow it.
+                match tokio_fs_ext::read_to_string(package.join("fuse.link")).await {
+                    Ok(content) => {
+                        let Some((link, is_pack)) = FuseLink::parse_with_kind(&content) else {
+                            continue;
+                        };
+                        let target = absolutize(&link.target_dir, cwd);
+                        let workspace = !is_pack
+                            && link.target_dir.has_root()
+                            && target != cwd
+                            && target.starts_with(cwd);
+                        if !target.starts_with(store_root) && !workspace {
+                            continue;
+                        }
+                        out.push(package.clone());
                     }
-                    let pkg_dir = scope_dir.join(sub.file_name());
-                    stack.push(pkg_dir.join("node_modules"));
-                    if !active_abs_targets.contains(&pkg_dir) {
-                        out.push(pkg_dir);
-                    }
-                }
-            } else if name_lossy != "fuse.link" && name_lossy != "node_modules" {
-                let pkg_dir = nm_dir.join(&name);
-                stack.push(pkg_dir.join("node_modules"));
-                if !active_abs_targets.contains(&pkg_dir) {
-                    out.push(pkg_dir);
+                    Err(e) if e.kind() == ErrorKind::NotFound => {}
+                    Err(e) if e.kind() == ErrorKind::InvalidData => continue,
+                    Err(e) => return Err(e.into()),
                 }
             }
+            stack.push(package.join("node_modules"));
         }
     }
+    Ok(out)
 }
 
 async fn prune_link_dirs(
@@ -592,29 +607,12 @@ pub(crate) async fn install(
     )
     .await?;
 
-    if !plan.workspace_links.is_empty() {
-        // When a previously registry-installed package becomes a workspace link,
-        // prune obsolete nested `fuse.link` directories under `<dst>/node_modules`
-        // so inner links cannot shadow dependencies living under `<workspace>/node_modules`.
-        let mut obsolete_nested: Vec<PathBuf> = Vec::new();
-        for link in &plan.workspace_links {
-            let under_root_nm = link.dst.starts_with(&root_nm);
-            if is_cold_node_modules && under_root_nm {
-                continue;
-            }
-            collect_obsolete_nested_link_dirs(
-                &link.dst,
-                &plan.active_abs_targets,
-                &mut obsolete_nested,
-            )
-            .await;
-        }
-        if !obsolete_nested.is_empty() {
-            prune_link_dirs(fuse, &cwd, obsolete_nested, false).await?;
-        }
-    }
-
+    let mut nested_roots = HashSet::new();
     for link in &plan.workspace_links {
+        // A dependency can leave either side when switching to a workspace
+        // or hoisting a previously nested dependency to the project root.
+        nested_roots.insert(link.dst.join("node_modules"));
+        nested_roots.insert(link.target_abs.join("node_modules"));
         let under_root_nm = link.dst.starts_with(&root_nm);
         let skip_read = is_cold_node_modules && under_root_nm;
         let root_has_extra = if plan.nested_parent_abs.contains(&link.dst) {
@@ -633,10 +631,6 @@ pub(crate) async fn install(
         )
         .await
         .map_err(|e| OpfsError::Other(format!("workspace link for {}: {e}", link.target_path)))?;
-    }
-
-    if plan.groups.is_empty() {
-        return Ok(());
     }
 
     let download_sem = Semaphore::new(max_downloads);
@@ -671,11 +665,29 @@ pub(crate) async fn install(
 
     let mut first_error: Option<OpfsError> = None;
     for result in results {
-        if let Err(e) = result
-            && first_error.is_none()
-        {
-            first_error = Some(e);
+        match result {
+            Ok(replaced) => nested_roots.extend(replaced),
+            Err(e) if first_error.is_none() => first_error = Some(e),
+            Err(_) => {}
         }
+    }
+
+    // A replacement can bundle a dependency that used to have its own mount.
+    // Reuse the existing link comparison so unchanged registry packages incur
+    // no extra OPFS probes. Keep all active links and all non-link user files.
+    if !nested_roots.is_empty() {
+        fuse.invalidate_obsolete_children(&nested_roots, &plan.active_abs_targets);
+        if is_cold_node_modules {
+            nested_roots.retain(|root| !root.starts_with(&root_nm));
+        }
+        let obsolete = collect_obsolete_nested_link_dirs(
+            nested_roots,
+            &plan.active_abs_targets,
+            &cwd,
+            &absolutize(store.root(), &cwd),
+        )
+        .await?;
+        prune_link_dirs(fuse, &cwd, obsolete, false).await?;
     }
 
     if let Some(e) = first_error {
@@ -834,7 +846,7 @@ async fn install_package_group_to_pack(
     is_cold_store: bool,
     nested_parents: &HashSet<PathBuf>,
     group: PackageGroup,
-) -> std::result::Result<(), OpfsError> {
+) -> Result<Vec<PathBuf>, OpfsError> {
     let expected_fp =
         archive::integrity_fingerprint(group.integrity.as_deref(), group.shasum.as_deref());
     let has_hash = expected_fp != "none";
@@ -1046,9 +1058,9 @@ async fn create_fuse_links(
     target_path: &Path,
     is_cold_node_modules: bool,
     nested_parents: &HashSet<PathBuf>,
-) -> std::result::Result<(), OpfsError> {
+) -> Result<Vec<PathBuf>, OpfsError> {
     let root_nm = cwd.join("node_modules");
-    futures::future::try_join_all(group.target_paths.iter().map(|target| {
+    let roots = futures::future::try_join_all(group.target_paths.iter().map(|target| {
         let root_nm = &root_nm;
         async move {
             let dst = absolutize(Path::new(target), cwd);
@@ -1061,15 +1073,16 @@ async fn create_fuse_links(
             } else {
                 None
             };
-            fuse.create_fuse_link_with_hint(target_path, &dst, skip_read, root_has_extra, true)
+            let replaced = fuse
+                .create_fuse_link_with_hint(target_path, &dst, skip_read, root_has_extra, true)
                 .await
                 .map_err(|e| OpfsError::Other(format!("fuse link for {target}: {e}")))?;
-            Ok::<_, OpfsError>(())
+            Ok::<_, OpfsError>(replaced.then(|| dst.join("node_modules")))
         }
     }))
     .await?;
 
-    Ok(())
+    Ok(roots.into_iter().flatten().collect())
 }
 
 #[cfg(test)]
@@ -1954,6 +1967,16 @@ mod tests {
         tokio_fs_ext::write(&nested_user_note, b"KEEP_NESTED_USER")
             .await
             .unwrap();
+        let peer = FuseFs::new(100);
+        let nested_helper = cwd.join("node_modules/demo/node_modules/helper/index.js");
+        assert_eq!(
+            peer.try_read(&nested_helper)
+                .await
+                .unwrap()
+                .unwrap()
+                .as_ref(),
+            b"NESTED_HELPER_V1"
+        );
 
         // Step 2: Switch to workspace packages/demo@2.0.0 (even with `.pack` suffix dir name!)
         // and nested `.pack` dependency inside packages/demo/node_modules/helper.
@@ -1987,6 +2010,20 @@ mod tests {
         install(&store, &fuse, &v2_lock, &InstallOptions::default(), &ctx)
             .await
             .unwrap();
+
+        // The first instance already deleted the old mount. The second install
+        // must retire its cached helper even though disk enumeration misses it.
+        install(&store, &peer, &v2_lock, &InstallOptions::default(), &ctx)
+            .await
+            .unwrap();
+        assert_eq!(
+            peer.try_read(&nested_helper)
+                .await
+                .unwrap()
+                .unwrap()
+                .as_ref(),
+            b"NESTED_HELPER_V2"
+        );
 
         // Must immediately read workspace v2 instead of stale registry v1,
         // and `.pack` dir name must NOT be misclassified as a pack archive.
@@ -2072,6 +2109,47 @@ mod tests {
         );
         fresh_fuse.clear();
 
+        // Hoisting must retire the real workspace child even with a cold cache.
+        let mut hoisted = v2_lock.clone();
+        let child = hoisted
+            .packages
+            .remove("packages/demo.pack/node_modules/helper")
+            .unwrap();
+        hoisted.packages.insert("node_modules/helper".into(), child);
+        let extra = ws_dir.join("node_modules/helper/note.txt");
+        tokio_fs_ext::write(&extra, b"keep").await.unwrap();
+        let other_link = ws_dir.join("node_modules/@other/tool/fuse.link");
+        tokio_fs_ext::create_dir_all(other_link.parent().unwrap())
+            .await
+            .unwrap();
+        tokio_fs_ext::write(&other_link, b"/other/store/tool.pack\n")
+            .await
+            .unwrap();
+        fuse.clear();
+        install(&store, &fuse, &hoisted, &InstallOptions::default(), &ctx)
+            .await
+            .unwrap();
+        fuse.clear();
+        assert!(fuse.try_read(&nested_helper).await.unwrap().is_none());
+        assert!(
+            tokio_fs_ext::metadata(ws_dir.join("node_modules/helper/fuse.link"))
+                .await
+                .is_err()
+        );
+        assert_eq!(tokio_fs_ext::read(&extra).await.unwrap(), b"keep");
+        assert_eq!(
+            tokio_fs_ext::read(&other_link).await.unwrap(),
+            b"/other/store/tool.pack\n"
+        );
+        assert_eq!(
+            fuse.try_read(&cwd.join("node_modules/helper/index.js"))
+                .await
+                .unwrap()
+                .unwrap()
+                .as_ref(),
+            b"NESTED_HELPER_V2"
+        );
+
         // Missing workspace link target fails fast WITHOUT pruning existing dev deps.
         let dev_url = "https://example.invalid/dev-keep/-/dev-keep-1.0.0.tgz";
         let dev_sha = seed_legacy("dev-keep", dev_url, b"DEV_KEEP").await;
@@ -2135,6 +2213,105 @@ mod tests {
 
         fuse.clear();
         let _ = tokio_fs_ext::remove_dir_all(base).await;
+    }
+
+    #[wasm_bindgen_test]
+    async fn test_new_pack_with_bundled_child_replaces_old_nested_mount() {
+        use crate::archive::{PackFile, gzip};
+        use crate::config::Config;
+        use serde_json::json;
+
+        let cwd = Path::new("/test_registry_bundled_replacement");
+        let _ = tokio_fs_ext::remove_dir_all(cwd).await;
+        let store = Store::new(&Config {
+            store_root: cwd.join("stores"),
+            download_retries: 1,
+            ..Default::default()
+        });
+        let ctx = InstallContext {
+            cwd: cwd.to_owned(),
+            max_concurrent_downloads: 2,
+            max_concurrent_extracts: 2,
+            max_in_flight_bytes: DEFAULT_MAX_IN_FLIGHT_BYTES,
+        };
+        let seed = async |name: &str, version: u8, files: &[PackFile]| {
+            let url = format!("https://example.invalid/{name}-{version}.tgz");
+            let data = gzip(files).unwrap();
+            let path = store.tgz_path(name, &url);
+            tokio_fs_ext::create_dir_all(path.parent().unwrap())
+                .await
+                .unwrap();
+            tokio_fs_ext::write(&path, &data).await.unwrap();
+            json!({"resolved": url, "shasum": sha1_hex(&data)})
+        };
+        let first = seed(
+            "demo",
+            1,
+            &[PackFile::new("package/index.js", b"v1".to_vec())],
+        )
+        .await;
+        let helper = seed(
+            "helper",
+            1,
+            &[PackFile::new("package/index.js", b"old".to_vec())],
+        )
+        .await;
+        let second = seed(
+            "demo",
+            2,
+            &[PackFile::new(
+                "package/node_modules/helper/index.js",
+                b"bundled".to_vec(),
+            )],
+        )
+        .await;
+        let lock = |entries| {
+            let data = json!({
+                "name": "project",
+                "version": "1.0.0",
+                "lockfileVersion": 3,
+                "requires": true,
+                "packages": entries,
+            });
+            PackageLock::from_json(&data.to_string()).unwrap()
+        };
+        let v1 = lock(
+            json!({"node_modules/demo":first, "node_modules/demo/node_modules/helper":helper}),
+        );
+        let v2 = lock(json!({"node_modules/demo":second}));
+        let fs = FuseFs::new(100);
+        let child = cwd.join("node_modules/demo/node_modules/helper");
+        install(&store, &fs, &v1, &InstallOptions::default(), &ctx)
+            .await
+            .unwrap();
+        assert_eq!(
+            fs.try_read(&child.join("index.js"))
+                .await
+                .unwrap()
+                .unwrap()
+                .as_ref(),
+            b"old"
+        );
+        tokio_fs_ext::write(child.join("keep.txt"), b"keep")
+            .await
+            .unwrap();
+        fs.clear();
+        install(&store, &fs, &v2, &InstallOptions::default(), &ctx)
+            .await
+            .unwrap();
+        assert_eq!(
+            fs.try_read(&child.join("index.js"))
+                .await
+                .unwrap()
+                .unwrap()
+                .as_ref(),
+            b"bundled"
+        );
+        assert_eq!(
+            tokio_fs_ext::read(child.join("keep.txt")).await.unwrap(),
+            b"keep"
+        );
+        let _ = tokio_fs_ext::remove_dir_all(cwd).await;
     }
 
     #[wasm_bindgen_test]
