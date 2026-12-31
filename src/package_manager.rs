@@ -357,14 +357,61 @@ async fn try_remove_empty_parent_dirs(cwd: &Path, start: &Path) {
     }
 }
 
-async fn prune_omitted_targets(
+async fn collect_obsolete_nested_link_dirs(
+    pkg_dst: &Path,
+    active_abs_targets: &HashSet<PathBuf>,
+    out: &mut Vec<PathBuf>,
+) {
+    let mut stack = vec![pkg_dst.join("node_modules")];
+    while let Some(nm_dir) = stack.pop() {
+        let Ok(stream) = tokio_fs_ext::read_dir(&nm_dir).await else {
+            continue;
+        };
+        let Ok(entries): std::io::Result<Vec<_>> = stream.collect() else {
+            continue;
+        };
+        for entry in entries {
+            if entry.file_type().ok().is_none_or(|ft| !ft.is_dir()) {
+                continue;
+            }
+            let name = entry.file_name();
+            let name_lossy = name.to_string_lossy();
+            if name_lossy.starts_with('@') {
+                let scope_dir = nm_dir.join(&name);
+                let Ok(scope_stream) = tokio_fs_ext::read_dir(&scope_dir).await else {
+                    continue;
+                };
+                let Ok(scope_entries): std::io::Result<Vec<_>> = scope_stream.collect() else {
+                    continue;
+                };
+                for sub in scope_entries {
+                    if sub.file_type().ok().is_none_or(|ft| !ft.is_dir()) {
+                        continue;
+                    }
+                    let pkg_dir = scope_dir.join(sub.file_name());
+                    stack.push(pkg_dir.join("node_modules"));
+                    if !active_abs_targets.contains(&pkg_dir) {
+                        out.push(pkg_dir);
+                    }
+                }
+            } else if name_lossy != "fuse.link" && name_lossy != "node_modules" {
+                let pkg_dir = nm_dir.join(&name);
+                stack.push(pkg_dir.join("node_modules"));
+                if !active_abs_targets.contains(&pkg_dir) {
+                    out.push(pkg_dir);
+                }
+            }
+        }
+    }
+}
+
+async fn prune_link_dirs(
     fuse: &FuseFs,
     cwd: &Path,
-    omitted_targets: &[String],
-    active_abs_targets: &HashSet<PathBuf>,
+    target_dirs: Vec<PathBuf>,
     is_cold_root_nm: bool,
 ) -> Result<(), OpfsError> {
-    if omitted_targets.is_empty() {
+    if target_dirs.is_empty() {
         return Ok(());
     }
 
@@ -374,11 +421,11 @@ async fn prune_omitted_targets(
     let mut did_disk_remove = false;
     let mut first_err: Option<OpfsError> = None;
 
-    let mut candidates: Vec<(usize, PathBuf)> = omitted_targets
-        .iter()
-        .filter_map(|target| {
-            let dst = absolutize(Path::new(target), cwd);
-            if active_abs_targets.contains(&dst) {
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    let mut candidates: Vec<(usize, PathBuf)> = target_dirs
+        .into_iter()
+        .filter_map(|dst| {
+            if !seen.insert(dst.clone()) {
                 return None;
             }
             if is_cold_root_nm && dst.starts_with(&root_nm) {
@@ -465,6 +512,26 @@ async fn prune_omitted_targets(
     Ok(())
 }
 
+async fn prune_omitted_targets(
+    fuse: &FuseFs,
+    cwd: &Path,
+    omitted_targets: &[String],
+    active_abs_targets: &HashSet<PathBuf>,
+    is_cold_root_nm: bool,
+) -> Result<(), OpfsError> {
+    if omitted_targets.is_empty() {
+        return Ok(());
+    }
+    let dirs: Vec<PathBuf> = omitted_targets
+        .iter()
+        .filter_map(|target| {
+            let dst = absolutize(Path::new(target), cwd);
+            (!active_abs_targets.contains(&dst)).then_some(dst)
+        })
+        .collect();
+    prune_link_dirs(fuse, cwd, dirs, is_cold_root_nm).await
+}
+
 // ── public entry point ───────────────────────────────────────────────────
 
 /// Install all packages from a lock file into immutable `.pack` archives.
@@ -524,6 +591,28 @@ pub(crate) async fn install(
         is_cold_node_modules,
     )
     .await?;
+
+    if !plan.workspace_links.is_empty() {
+        // When a previously registry-installed package becomes a workspace link,
+        // prune obsolete nested `fuse.link` directories under `<dst>/node_modules`
+        // so inner links cannot shadow dependencies living under `<workspace>/node_modules`.
+        let mut obsolete_nested: Vec<PathBuf> = Vec::new();
+        for link in &plan.workspace_links {
+            let under_root_nm = link.dst.starts_with(&root_nm);
+            if is_cold_node_modules && under_root_nm {
+                continue;
+            }
+            collect_obsolete_nested_link_dirs(
+                &link.dst,
+                &plan.active_abs_targets,
+                &mut obsolete_nested,
+            )
+            .await;
+        }
+        if !obsolete_nested.is_empty() {
+            prune_link_dirs(fuse, &cwd, obsolete_nested, false).await?;
+        }
+    }
 
     for link in &plan.workspace_links {
         let under_root_nm = link.dst.starts_with(&root_nm);
@@ -1737,7 +1826,9 @@ mod tests {
         let fuse = FuseFs::new(100);
 
         let demo_v1_url = "https://example.invalid/demo/-/demo-1.0.0.tgz";
+        let helper_v1_url = "https://example.invalid/helper/-/helper-1.0.0.tgz";
         let helper_v2_url = "https://example.invalid/helper/-/helper-2.0.0.tgz";
+        let scoped_v1_url = "https://example.invalid/util/-/util-1.0.0.tgz";
         let seed_legacy = async |name: &str, url: &str, content: &[u8]| {
             let tgz = gzip(&[PackFile::new("package/index.js", content.to_vec())]).unwrap();
             let path = store.tgz_path(name, url);
@@ -1747,7 +1838,9 @@ mod tests {
             tokio_fs_ext::write(&path, &tgz).await.unwrap();
         };
         seed_legacy("demo", demo_v1_url, b"REGISTRY_DEMO_V1").await;
+        seed_legacy("helper", helper_v1_url, b"NESTED_HELPER_V1").await;
         seed_legacy("helper", helper_v2_url, b"NESTED_HELPER_V2").await;
+        seed_legacy("@s/util", scoped_v1_url, b"SCOPED_UTIL_V1").await;
 
         let ctx = InstallContext {
             cwd: cwd.clone(),
@@ -1756,7 +1849,8 @@ mod tests {
             max_in_flight_bytes: DEFAULT_MAX_IN_FLIGHT_BYTES,
         };
 
-        // Step 1: Install registry demo@1.0.0.
+        // Step 1: Install registry demo@1.0.0 with nested dependencies under
+        // node_modules/demo/node_modules/{helper,@s/util} and warm FuseFs caches.
         let v1_lock = PackageLock::from_json(&format!(
             r#"{{
                 "name": "proj",
@@ -1768,6 +1862,14 @@ mod tests {
                     "node_modules/demo": {{
                         "version": "1.0.0",
                         "resolved": "{demo_v1_url}"
+                    }},
+                    "node_modules/demo/node_modules/helper": {{
+                        "version": "1.0.0",
+                        "resolved": "{helper_v1_url}"
+                    }},
+                    "node_modules/demo/node_modules/@s/util": {{
+                        "version": "1.0.0",
+                        "resolved": "{scoped_v1_url}"
                     }}
                 }}
             }}"#
@@ -1784,6 +1886,27 @@ mod tests {
                 .as_ref(),
             b"REGISTRY_DEMO_V1"
         );
+        assert_eq!(
+            fuse.try_read(&cwd.join("node_modules/demo/node_modules/helper/index.js"))
+                .await
+                .unwrap()
+                .unwrap()
+                .as_ref(),
+            b"NESTED_HELPER_V1"
+        );
+        assert_eq!(
+            fuse.try_read(&cwd.join("node_modules/demo/node_modules/@s/util/index.js"))
+                .await
+                .unwrap()
+                .unwrap()
+                .as_ref(),
+            b"SCOPED_UTIL_V1"
+        );
+        // Preserve user files under stale nested package dirs while pruning fuse.link.
+        let nested_user_note = cwd.join("node_modules/demo/node_modules/@s/util/keep.txt");
+        tokio_fs_ext::write(&nested_user_note, b"KEEP_NESTED_USER")
+            .await
+            .unwrap();
 
         // Step 2: Switch to workspace packages/demo@2.0.0 (even with `.pack` suffix dir name!)
         // and nested `.pack` dependency inside packages/demo/node_modules/helper.
@@ -1827,7 +1950,16 @@ mod tests {
                 .as_ref(),
             b"WORKSPACE_DEMO_V2"
         );
-        // Recursive FuseFs hop resolves nested `.pack` inside workspace target!
+        // Recursive FuseFs hop resolves nested `.pack` inside workspace target
+        // (and stale nested `node_modules/demo/node_modules/helper` v1 link was pruned)!
+        assert_eq!(
+            fuse.try_read(&cwd.join("packages/demo.pack/node_modules/helper/index.js"))
+                .await
+                .unwrap()
+                .unwrap()
+                .as_ref(),
+            b"NESTED_HELPER_V2"
+        );
         assert_eq!(
             fuse.try_read(&cwd.join("node_modules/demo/node_modules/helper/index.js"))
                 .await
@@ -1835,6 +1967,17 @@ mod tests {
                 .unwrap()
                 .as_ref(),
             b"NESTED_HELPER_V2"
+        );
+        // Obsolete scoped nested link was pruned while preserving user files.
+        assert!(
+            fuse.try_read(&cwd.join("node_modules/demo/node_modules/@s/util/index.js"))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            tokio_fs_ext::read(&nested_user_note).await.unwrap(),
+            b"KEEP_NESTED_USER"
         );
         let dir_entries = fuse
             .try_read_dir(&cwd.join("node_modules/demo/node_modules/helper"))
