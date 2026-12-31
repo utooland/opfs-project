@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use bytes::Bytes;
 use futures::FutureExt;
-use futures::future::{LocalBoxFuture, Shared};
+use futures::future::{LocalBoxFuture, WeakShared};
 use parking_lot::Mutex;
 
 use crate::lru::ByteLru;
@@ -29,7 +29,7 @@ pub(crate) const DEFAULT_PACK_INDEX_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
 pub(crate) const DEFAULT_SMALL_PACK_CACHE_MAX_BYTES: usize = 6 * 1024 * 1024;
 
 type SharedIndexResult = Result<Arc<CompactPackIndex>, Arc<io::Error>>;
-type IndexFlight = (u64, Shared<LocalBoxFuture<'static, SharedIndexResult>>);
+type IndexFlight = (u64, WeakShared<LocalBoxFuture<'static, SharedIndexResult>>);
 type IndexFlightKey = (u64, PathBuf);
 
 static NEXT_PACK_CACHE_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
@@ -89,8 +89,9 @@ impl PackCache {
             let mut m = map.borrow_mut();
             if let Some((flight_gen, existing)) = m.get(&flight_key)
                 && *flight_gen == start_gen
+                && let Some(shared) = existing.upgrade()
             {
-                return existing.clone();
+                return shared;
             }
 
             let inner = Arc::clone(&self.inner);
@@ -157,7 +158,10 @@ impl PackCache {
             .boxed_local();
 
             let shared = fut.shared();
-            m.insert(flight_key, (start_gen, shared.clone()));
+            // IndexFlightGuard re-enters this map on drop. Never let the map own
+            // the last strong reference to an unfinished load.
+            let weak = shared.downgrade().expect("new index load is not polled");
+            m.insert(flight_key, (start_gen, weak));
             shared
         });
 

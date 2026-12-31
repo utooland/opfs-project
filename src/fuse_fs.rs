@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
 use bytes::Bytes;
 use futures::FutureExt;
-use futures::future::{LocalBoxFuture, Shared};
+use futures::future::{LocalBoxFuture, WeakShared};
 use futures::lock::Mutex as AsyncMutex;
 use parking_lot::Mutex;
 use tokio_fs_ext::{DirEntry, FileType, Metadata};
@@ -165,7 +165,7 @@ enum LinkState {
 }
 
 type SharedLinkResult = Option<Arc<CachedFuseLink>>;
-type LinkFlight = (u64, Shared<LocalBoxFuture<'static, SharedLinkResult>>);
+type LinkFlight = (u64, WeakShared<LocalBoxFuture<'static, SharedLinkResult>>);
 type LinkFlightKey = (u64, PathBuf);
 
 static NEXT_FUSE_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
@@ -1016,8 +1016,9 @@ impl FuseFs {
             let mut m = map.borrow_mut();
             if let Some((flight_gen, existing)) = m.get(&flight_key)
                 && *flight_gen == start_gen
+                && let Some(shared) = existing.upgrade()
             {
-                return existing.clone();
+                return shared;
             }
 
             let state_arc = Arc::clone(&self.state);
@@ -1085,7 +1086,10 @@ impl FuseFs {
             .boxed_local();
 
             let shared = fut.shared();
-            m.insert(flight_key, (start_gen, shared.clone()));
+            // Only waiters own the future. Dropping the last one runs LinkFlightGuard
+            // outside the map borrow, even if a later clear or insert replaces this entry.
+            let weak = shared.downgrade().expect("new link lookup is not polled");
+            m.insert(flight_key, (start_gen, weak));
             shared
         });
 
@@ -1499,6 +1503,48 @@ mod tests {
 
         fs.clear();
         let _ = tokio_fs_ext::remove_dir_all(base).await;
+    }
+
+    #[wasm_bindgen_test]
+    async fn test_cancel_pending_link_read() {
+        let project = crate::OpfsProject::default();
+        let base = Path::new("/test_cancel_pending_link_read");
+        let _ = tokio_fs_ext::remove_dir_all(base).await;
+        let src = base.join("packages/demo");
+        let dst = base.join("node_modules/demo");
+        let link = dst.join("fuse.link");
+        let file = dst.join("index.js");
+        project.create_dir_all(&src).await.unwrap();
+        project.write(src.join("index.js"), b"ok").await.unwrap();
+        project
+            .fuse_fs()
+            .create_fuse_link(&src, &dst)
+            .await
+            .unwrap();
+        let fs = project.fuse_fs();
+        fs.clear();
+        let key = (fs.state.instance_id, link.clone());
+        let mut a = Box::pin(project.read(&file));
+        let mut b = Box::pin(project.read(&file));
+        assert!(futures::poll!(&mut a).is_pending());
+        assert!(futures::poll!(&mut b).is_pending());
+        drop(a);
+        assert!(LINK_IN_FLIGHT.with(|m| m.borrow().contains_key(&key)));
+        drop(b);
+        assert!(!LINK_IN_FLIGHT.with(|m| m.borrow().contains_key(&key)));
+        fs.clear();
+
+        // A cancelled older generation must not remove a replacement in progress.
+        let mut old = Box::pin(project.read(&file));
+        assert!(futures::poll!(&mut old).is_pending());
+        project.invalidate_path(&link, MutationKind::Write);
+        let mut new = Box::pin(project.read(&file));
+        assert!(futures::poll!(&mut new).is_pending());
+        drop(old);
+        assert!(LINK_IN_FLIGHT.with(|m| m.borrow().contains_key(&key)));
+        assert_eq!(new.await.unwrap().as_ref(), b"ok");
+        assert!(!LINK_IN_FLIGHT.with(|m| m.borrow().contains_key(&key)));
+        project.remove_dir_all(base).await.unwrap();
     }
 
     #[wasm_bindgen_test]

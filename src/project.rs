@@ -396,6 +396,12 @@ mod tests {
         // metadata succeeds on pack-backed file & subdir
         let file_in_pack = pkg_link.join("lib/index.js");
         let dir_in_pack = pkg_link.join("lib");
+        // The link is warm, but the index is still cold. Clear after cancelling
+        // the last waiter, then verify the next lookup can load the same pack.
+        let mut pending = Box::pin(project.read(&file_in_pack));
+        assert!(futures::poll!(&mut pending).is_pending());
+        drop(pending);
+        project.fuse_fs().clear();
         let file_meta = project.metadata(&file_in_pack).await.unwrap();
         assert!(file_meta.is_file());
         assert_eq!(file_meta.len(), b"export const v = 1;".len() as u64);
