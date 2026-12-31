@@ -17,8 +17,8 @@ use parking_lot::Mutex;
 
 use crate::lru::ByteLru;
 use crate::pack::format::{
-    CompactPackIndex, PACK_TAIL_READ_BYTES, PACK_TRAILER_LEN, PackFileSpan, decode_compact_index,
-    decode_meta, parse_trailer,
+    CompactPackIndex, PACK_TAIL_READ_BYTES, PACK_TRAILER_LEN, PackFileSpan, TailWindow,
+    decode_compact_index, decode_meta,
 };
 use crate::pack::opfs_io::{
     bump_opfs_handle_epoch, open_pack_file_snapshot, read_blob_range_resilient,
@@ -229,6 +229,73 @@ impl PackCache {
     }
 }
 
+async fn read_exact_blob_range(
+    pack_path: &Path,
+    start: u64,
+    end: u64,
+    probe_mode: bool,
+) -> io::Result<Vec<u8>> {
+    let expected_len = end
+        .checked_sub(start)
+        .and_then(|n| usize::try_from(n).ok())
+        .ok_or_else(|| Error::new(ErrorKind::InvalidData, "invalid pack read range"))?;
+    let bytes = read_blob_range_resilient(pack_path, start, end, probe_mode).await?;
+    if bytes.len() != expected_len {
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            "short read on pack section",
+        ));
+    }
+    Ok(bytes)
+}
+
+async fn read_section_with_tail(
+    pack_path: &Path,
+    window: &TailWindow<'_>,
+    start: u64,
+    end: u64,
+    probe_mode: bool,
+) -> io::Result<Vec<u8>> {
+    let (prefix, overlap) = window.split_range(start, end);
+    match prefix {
+        None => Ok(overlap.to_vec()),
+        Some((p_start, p_end)) => {
+            let head = read_exact_blob_range(pack_path, p_start, p_end, probe_mode).await?;
+            if overlap.is_empty() {
+                return Ok(head);
+            }
+            let mut combined = Vec::with_capacity(head.len() + overlap.len());
+            combined.extend_from_slice(&head);
+            combined.extend_from_slice(overlap);
+            Ok(combined)
+        }
+    }
+}
+
+async fn hash_section_with_tail(
+    pack_path: &Path,
+    window: &TailWindow<'_>,
+    start: u64,
+    end: u64,
+    probe_mode: bool,
+) -> io::Result<u32> {
+    let (prefix, overlap) = window.split_range(start, end);
+    let mut hasher = crc32fast::Hasher::new();
+    if let Some((p_start, p_end)) = prefix {
+        let mut pos = p_start;
+        while pos < p_end {
+            let chunk_end = (pos + PAYLOAD_VERIFY_CHUNK_BYTES).min(p_end);
+            let chunk = read_exact_blob_range(pack_path, pos, chunk_end, probe_mode).await?;
+            hasher.update(&chunk);
+            pos = chunk_end;
+        }
+    }
+    if !overlap.is_empty() {
+        hasher.update(overlap);
+    }
+    Ok(hasher.finalize())
+}
+
 async fn load_index_and_optional_payload(
     pack_path: &Path,
 ) -> io::Result<(CompactPackIndex, Option<Bytes>)> {
@@ -243,48 +310,41 @@ async fn load_index_and_optional_payload(
 
     let tail_start = file_size.saturating_sub(PACK_TAIL_READ_BYTES);
     let tail = read_blob_range_resilient(pack_path, tail_start, file_size, false).await?;
-    if tail.len() < PACK_TRAILER_LEN as usize {
-        return Err(Error::new(
-            ErrorKind::InvalidData,
-            "short read on pack trailer",
-        ));
-    }
-
-    let trailer = &tail[tail.len() - PACK_TRAILER_LEN as usize..];
-    let bounds = parse_trailer(trailer, file_size)?;
+    let window = TailWindow::new(&tail, tail_start, file_size)?;
+    let bounds = window.parse_trailer()?;
     let trailer_start = file_size - PACK_TRAILER_LEN;
 
     // Validate meta CRC32 from the same read when covered (fetch exact span otherwise).
-    if bounds.meta_offset >= tail_start {
-        let s = (bounds.meta_offset - tail_start) as usize;
-        let e = (trailer_start - tail_start) as usize;
-        let _ = decode_meta(&tail[s..e], bounds)?;
+    if let Some(meta_slice) = window.slice_if_covered(bounds.meta_offset, trailer_start) {
+        let _ = decode_meta(meta_slice, bounds)?;
     } else {
         let meta_bytes =
-            read_blob_range_resilient(pack_path, bounds.meta_offset, trailer_start, false).await?;
+            read_section_with_tail(pack_path, &window, bounds.meta_offset, trailer_start, false)
+                .await?;
         let _ = decode_meta(&meta_bytes, bounds)?;
     }
 
-    let index = if bounds.index_offset >= tail_start {
-        let s = (bounds.index_offset - tail_start) as usize;
-        let e = (bounds.meta_offset - tail_start) as usize;
-        decode_compact_index(&tail[s..e], bounds)?
+    let index = if let Some(index_slice) =
+        window.slice_if_covered(bounds.index_offset, bounds.meta_offset)
+    {
+        decode_compact_index(index_slice, bounds)?
     } else {
-        // Reuse the overlapping tail portion and only fetch `[index_offset .. tail_start)`.
-        let mut combined = Vec::with_capacity(bounds.index_len as usize);
-        let head =
-            read_blob_range_resilient(pack_path, bounds.index_offset, tail_start, false).await?;
-        combined.extend_from_slice(&head);
-        let overlap_end = (bounds.meta_offset - tail_start) as usize;
-        combined.extend_from_slice(&tail[..overlap_end]);
+        let combined = read_section_with_tail(
+            pack_path,
+            &window,
+            bounds.index_offset,
+            bounds.meta_offset,
+            false,
+        )
+        .await?;
         decode_compact_index(&combined, bounds)?
     };
 
     // Strict invariant: cache full payload only when the entire file fit inside the 32 KiB read.
-    let small_payload = if tail_start == 0 {
-        Some(Bytes::copy_from_slice(
-            &tail[..bounds.index_offset as usize],
-        ))
+    let small_payload = if window.tail_start() == 0 {
+        window
+            .slice_if_covered(0, bounds.index_offset)
+            .map(Bytes::copy_from_slice)
     } else {
         None
     };
@@ -310,24 +370,24 @@ pub(crate) async fn has_valid_pack(pack_path: &Path, expected_fp: &str) -> bool 
     let Ok(tail) = read_blob_range_resilient(pack_path, tail_start, file_size, true).await else {
         return false;
     };
-    if tail.len() < PACK_TRAILER_LEN as usize {
+    let Ok(window) = TailWindow::new(&tail, tail_start, file_size) else {
         remove_thread_local_file_cache(pack_path);
         return false;
-    }
-
-    let trailer = &tail[tail.len() - PACK_TRAILER_LEN as usize..];
-    let Ok(bounds) = parse_trailer(trailer, file_size) else {
+    };
+    let Ok(bounds) = window.parse_trailer() else {
         remove_thread_local_file_cache(pack_path);
         return false;
     };
     let trailer_start = file_size - PACK_TRAILER_LEN;
 
-    let meta_result = if bounds.meta_offset >= tail_start {
-        let s = (bounds.meta_offset - tail_start) as usize;
-        let e = (trailer_start - tail_start) as usize;
-        decode_meta(&tail[s..e], bounds)
+    let meta_result = if let Some(meta_slice) =
+        window.slice_if_covered(bounds.meta_offset, trailer_start)
+    {
+        decode_meta(meta_slice, bounds)
     } else {
-        match read_blob_range_resilient(pack_path, bounds.meta_offset, trailer_start, true).await {
+        match read_section_with_tail(pack_path, &window, bounds.meta_offset, trailer_start, true)
+            .await
+        {
             Ok(fetched) => decode_meta(&fetched, bounds),
             Err(_) => {
                 remove_thread_local_file_cache(pack_path);
@@ -344,52 +404,28 @@ pub(crate) async fn has_valid_pack(pack_path: &Path, expected_fp: &str) -> bool 
         return false;
     }
 
-    let index_crc = if bounds.index_offset >= tail_start {
-        let s = (bounds.index_offset - tail_start) as usize;
-        let e = (bounds.meta_offset - tail_start) as usize;
-        crc32fast::hash(&tail[s..e])
-    } else {
-        let mut hasher = crc32fast::Hasher::new();
-        let prefix_end = tail_start.min(bounds.meta_offset);
-        let Ok(head) =
-            read_blob_range_resilient(pack_path, bounds.index_offset, prefix_end, true).await
-        else {
-            remove_thread_local_file_cache(pack_path);
-            return false;
-        };
-        hasher.update(&head);
-        if bounds.meta_offset > tail_start {
-            let overlap_end = (bounds.meta_offset - tail_start) as usize;
-            hasher.update(&tail[..overlap_end]);
-        }
-        hasher.finalize()
+    let Ok(index_crc) = hash_section_with_tail(
+        pack_path,
+        &window,
+        bounds.index_offset,
+        bounds.meta_offset,
+        true,
+    )
+    .await
+    else {
+        remove_thread_local_file_cache(pack_path);
+        return false;
     };
-
     if index_crc != bounds.index_crc32 {
         remove_thread_local_file_cache(pack_path);
         return false;
     }
 
-    let payload_crc = if tail_start == 0 {
-        crc32fast::hash(&tail[..bounds.index_offset as usize])
-    } else {
-        let mut hasher = crc32fast::Hasher::new();
-        let stream_end = tail_start.min(bounds.index_offset);
-        let mut pos = 0u64;
-        while pos < stream_end {
-            let chunk_end = (pos + PAYLOAD_VERIFY_CHUNK_BYTES).min(stream_end);
-            let Ok(chunk) = read_blob_range_resilient(pack_path, pos, chunk_end, true).await else {
-                remove_thread_local_file_cache(pack_path);
-                return false;
-            };
-            hasher.update(&chunk);
-            pos = chunk_end;
-        }
-        if bounds.index_offset > tail_start {
-            let overlap_end = (bounds.index_offset - tail_start) as usize;
-            hasher.update(&tail[..overlap_end]);
-        }
-        hasher.finalize()
+    let Ok(payload_crc) =
+        hash_section_with_tail(pack_path, &window, 0, bounds.index_offset, true).await
+    else {
+        remove_thread_local_file_cache(pack_path);
+        return false;
     };
 
     if payload_crc != meta.payload_crc32 {

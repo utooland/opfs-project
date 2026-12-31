@@ -14,6 +14,8 @@ use crate::path_util::{has_disallowed_tar_prefix, normalize_rel_path};
 pub(crate) const PACK_MAGIC: [u8; 4] = *b"OPPK";
 pub(crate) const PACK_VERSION: u32 = 1;
 pub(crate) const PACK_TRAILER_LEN: u64 = 48;
+/// Maximum legal encoded meta section size (`u16` len + `u16::MAX` UTF-8 fingerprint + `u32` payload CRC32).
+pub(crate) const PACK_MAX_META_LEN: u64 = 2 + (u16::MAX as u64) + 4;
 #[cfg_attr(
     not(all(target_family = "wasm", target_os = "unknown")),
     allow(dead_code)
@@ -367,6 +369,13 @@ pub(crate) fn parse_trailer(trailer: &[u8], file_size: u64) -> io::Result<Traile
         ));
     }
 
+    if meta_len > PACK_MAX_META_LEN {
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            format!("pack meta section exceeds maximum length: {meta_len}"),
+        ));
+    }
+
     Ok(TrailerBounds {
         index_offset,
         index_len,
@@ -376,6 +385,80 @@ pub(crate) fn parse_trailer(trailer: &[u8], file_size: u64) -> io::Result<Traile
         meta_crc32,
         file_size,
     })
+}
+
+/// Validated view over the trailing `[tail_start .. file_size)` read of a `.pack` file.
+///
+/// Centralizes tail length validation, trailer parsing, and non-underflowing section slicing
+/// across `PackCache`, `has_valid_pack`, and `verify_pack_via_sync_handle`.
+#[derive(Debug)]
+pub(crate) struct TailWindow<'a> {
+    tail: &'a [u8],
+    tail_start: u64,
+    file_size: u64,
+}
+
+impl<'a> TailWindow<'a> {
+    pub(crate) fn new(tail: &'a [u8], tail_start: u64, file_size: u64) -> io::Result<Self> {
+        let expected_len = file_size
+            .checked_sub(tail_start)
+            .and_then(|n| usize::try_from(n).ok())
+            .ok_or_else(|| Error::new(ErrorKind::InvalidData, "invalid pack tail range"))?;
+        if expected_len < PACK_TRAILER_LEN as usize || tail.len() != expected_len {
+            return Err(Error::new(
+                ErrorKind::InvalidData,
+                "short read on pack tail",
+            ));
+        }
+        Ok(Self {
+            tail,
+            tail_start,
+            file_size,
+        })
+    }
+
+    pub(crate) fn parse_trailer(&self) -> io::Result<TrailerBounds> {
+        let trailer_start = self.tail.len() - PACK_TRAILER_LEN as usize;
+        parse_trailer(&self.tail[trailer_start..], self.file_size)
+    }
+
+    /// Return `&tail[s..e]` when `[start .. end)` lies completely within this tail window.
+    pub(crate) fn slice_if_covered(&self, start: u64, end: u64) -> Option<&'a [u8]> {
+        if start < self.tail_start || end < start || end > self.file_size {
+            return None;
+        }
+        let s = usize::try_from(start - self.tail_start).ok()?;
+        let e = usize::try_from(end - self.tail_start).ok()?;
+        self.tail.get(s..e)
+    }
+
+    /// Split `[start .. end)` into `(uncovered_prefix_range, tail_overlap_slice)`.
+    /// Never underflows even when `end <= tail_start`.
+    pub(crate) fn split_range(&self, start: u64, end: u64) -> (Option<(u64, u64)>, &'a [u8]) {
+        if end <= start {
+            return (None, &[]);
+        }
+        if let Some(slice) = self.slice_if_covered(start, end) {
+            return (None, slice);
+        }
+        let prefix_end = end.min(self.tail_start);
+        let prefix = if start < prefix_end {
+            Some((start, prefix_end))
+        } else {
+            None
+        };
+        let overlap = if end > self.tail_start {
+            let overlap_start = start.max(self.tail_start);
+            self.slice_if_covered(overlap_start, end).unwrap_or(&[])
+        } else {
+            &[]
+        };
+        (prefix, overlap)
+    }
+
+    pub(crate) fn tail_start(&self) -> u64 {
+        self.tail_start
+    }
 }
 
 pub(crate) fn encode_meta(fingerprint: &str, payload_crc32: u32) -> io::Result<Vec<u8>> {
@@ -935,5 +1018,61 @@ mod tests {
         assert_ne!(a, b);
         assert_ne!(a, c);
         assert!(a.to_string_lossy().ends_with(".pack.ref"));
+    }
+
+    #[test]
+    fn test_parse_trailer_caps_meta_len_and_tail_window_guards_underflow() {
+        // Oversized meta_len (> PACK_MAX_META_LEN) must be rejected before any allocation.
+        let huge_meta_len = PACK_MAX_META_LEN + 1;
+        let bad_bounds = TrailerBounds {
+            index_offset: 0,
+            index_len: 0,
+            meta_offset: 0,
+            meta_len: huge_meta_len,
+            index_crc32: 0,
+            meta_crc32: 0,
+            file_size: huge_meta_len + PACK_TRAILER_LEN,
+        };
+        let bad_trailer = encode_trailer(bad_bounds);
+        assert_eq!(
+            parse_trailer(&bad_trailer, bad_bounds.file_size)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidData
+        );
+
+        // Short tail read (e.g. concurrently truncated file >= 48 B) must be rejected cleanly.
+        let file_size = 1000u64;
+        let tail_start = 0u64;
+        let short_tail = vec![0u8; 64];
+        assert_eq!(
+            TailWindow::new(&short_tail, tail_start, file_size)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidData
+        );
+
+        // Valid large meta spanning before tail_start: split_range must never underflow.
+        let large_file_size = 80_000u64;
+        let large_tail_start = large_file_size - PACK_TAIL_READ_BYTES; // 47_232
+        let tail_buf = vec![0xABu8; PACK_TAIL_READ_BYTES as usize];
+        let win = TailWindow::new(&tail_buf, large_tail_start, large_file_size).unwrap();
+
+        // Index sits completely before tail_start because meta_offset < tail_start.
+        let index_offset = 100u64;
+        let meta_offset = 40_000u64; // < 47_232
+        let (prefix, overlap) = win.split_range(index_offset, meta_offset);
+        assert_eq!(prefix, Some((100, 40_000)));
+        assert!(overlap.is_empty());
+
+        // Range straddling tail_start splits into prefix + tail overlap.
+        let (prefix, overlap) = win.split_range(40_000, 50_000);
+        assert_eq!(prefix, Some((40_000, large_tail_start)));
+        assert_eq!(overlap.len(), (50_000 - large_tail_start) as usize);
+
+        // Range wholly inside tail window needs no extra read.
+        let (prefix, overlap) = win.split_range(50_000, 50_100);
+        assert_eq!(prefix, None);
+        assert_eq!(overlap.len(), 100);
     }
 }

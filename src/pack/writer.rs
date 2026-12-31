@@ -18,9 +18,11 @@ use web_sys::{
 };
 
 use crate::pack::cache::has_valid_pack;
+#[cfg(test)]
+use crate::pack::format::parse_trailer;
 use crate::pack::format::{
-    PACK_TAIL_READ_BYTES, PACK_TRAILER_LEN, TrailerBounds, decode_meta, encode_compact_index,
-    encode_meta, encode_trailer, normalize_tar_entry_path, parse_trailer,
+    PACK_TAIL_READ_BYTES, PACK_TRAILER_LEN, TailWindow, TrailerBounds, decode_meta,
+    encode_compact_index, encode_meta, encode_trailer, normalize_tar_entry_path,
 };
 use crate::pack::opfs_io::{
     bump_opfs_handle_epoch, open_dir_handle, open_file_handle, opfs_err,
@@ -545,16 +547,17 @@ fn verify_pack_via_sync_handle(handle: &FileSystemSyncAccessHandle, expected_fp:
     let Ok(tail) = read_from_handle(tail_start, tail_len) else {
         return false;
     };
-    let trailer = &tail[tail.len() - PACK_TRAILER_LEN as usize..];
-    let Ok(bounds) = parse_trailer(trailer, file_size) else {
+    let Ok(window) = TailWindow::new(&tail, tail_start, file_size) else {
+        return false;
+    };
+    let Ok(bounds) = window.parse_trailer() else {
         return false;
     };
     let trailer_start = file_size - PACK_TRAILER_LEN;
 
-    let meta = if bounds.meta_offset >= tail_start {
-        let s = (bounds.meta_offset - tail_start) as usize;
-        let e = (trailer_start - tail_start) as usize;
-        decode_meta(&tail[s..e], bounds)
+    let meta = if let Some(meta_slice) = window.slice_if_covered(bounds.meta_offset, trailer_start)
+    {
+        decode_meta(meta_slice, bounds)
     } else {
         let Ok(fetched) = read_from_handle(bounds.meta_offset, bounds.meta_len as usize) else {
             return false;
@@ -569,39 +572,29 @@ fn verify_pack_via_sync_handle(handle: &FileSystemSyncAccessHandle, expected_fp:
         return false;
     }
 
-    let index_crc = if bounds.index_offset >= tail_start {
-        let s = (bounds.index_offset - tail_start) as usize;
-        let e = (bounds.meta_offset - tail_start) as usize;
-        crc32fast::hash(&tail[s..e])
-    } else {
+    let hash_with_window = |start: u64, end: u64| -> Option<u32> {
+        let (prefix, overlap) = window.split_range(start, end);
         let mut hasher = crc32fast::Hasher::new();
-        let prefix_end = tail_start.min(bounds.meta_offset);
-        if !hash_range_from_handle(bounds.index_offset, prefix_end, &mut hasher) {
-            return false;
+        if let Some((p_start, p_end)) = prefix
+            && !hash_range_from_handle(p_start, p_end, &mut hasher)
+        {
+            return None;
         }
-        if bounds.meta_offset > tail_start {
-            let overlap_end = (bounds.meta_offset - tail_start) as usize;
-            hasher.update(&tail[..overlap_end]);
+        if !overlap.is_empty() {
+            hasher.update(overlap);
         }
-        hasher.finalize()
+        Some(hasher.finalize())
+    };
+
+    let Some(index_crc) = hash_with_window(bounds.index_offset, bounds.meta_offset) else {
+        return false;
     };
     if index_crc != bounds.index_crc32 {
         return false;
     }
 
-    let payload_crc = if tail_start == 0 {
-        crc32fast::hash(&tail[..bounds.index_offset as usize])
-    } else {
-        let mut hasher = crc32fast::Hasher::new();
-        let stream_end = tail_start.min(bounds.index_offset);
-        if !hash_range_from_handle(0, stream_end, &mut hasher) {
-            return false;
-        }
-        if bounds.index_offset > tail_start {
-            let overlap_end = (bounds.index_offset - tail_start) as usize;
-            hasher.update(&tail[..overlap_end]);
-        }
-        hasher.finalize()
+    let Some(payload_crc) = hash_with_window(0, bounds.index_offset) else {
+        return false;
     };
     payload_crc == meta.payload_crc32
 }
@@ -1308,6 +1301,43 @@ mod tests {
         ));
         assert!(tokio_fs_ext::metadata(&bad_pack).await.is_err());
 
+        let _ = tokio_fs_ext::remove_dir_all(base).await;
+    }
+
+    #[wasm_bindgen_test]
+    async fn test_large_meta_spanning_before_tail_start_loads_without_underflow() {
+        use crate::pack::cache::PackCache;
+
+        let base = Path::new("/test_pack_large_meta_underflow");
+        let _ = tokio_fs_ext::remove_dir_all(base).await;
+        let path = base.join("large-meta.pack");
+
+        // Fingerprint > 32 KiB pushes `meta_offset < tail_start` while remaining <= u16::MAX.
+        let long_fp = "f".repeat(40_000);
+        let tgz = gzip(&[
+            PackFile::new("package/package.json", br#"{"name":"big-meta"}"#.to_vec()),
+            PackFile::new("package/index.js", b"export const ok = true;".to_vec()),
+        ])
+        .unwrap();
+
+        stream_tgz_to_pack(&tgz, &path, &long_fp).await.unwrap();
+        assert!(has_valid_pack(&path, &long_fp).await);
+
+        let cache = PackCache::new(1024 * 1024, 1024 * 1024);
+        let idx = cache.get_or_load_index(&path).await.unwrap();
+        let span = idx.find_file("index.js").unwrap();
+        assert_eq!(
+            cache.read_entry(&path, span).await.unwrap().as_ref(),
+            b"export const ok = true;"
+        );
+
+        // Also exercise in-place re-verification (`verify_pack_via_sync_handle`) with large meta.
+        write_pack_in_place(b"corrupt", &path, &long_fp, 64 * 1024)
+            .await
+            .unwrap();
+        assert!(has_valid_pack(&path, &long_fp).await);
+
+        cache.clear();
         let _ = tokio_fs_ext::remove_dir_all(base).await;
     }
 }
