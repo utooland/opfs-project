@@ -79,6 +79,35 @@ pub(crate) fn has_disallowed_tar_prefix(path: &Path) -> bool {
         })
 }
 
+/// Return `true` when `name` is a safe npm package name (`<pkg>` or `@<scope>/<pkg>`)
+/// that cannot traverse outside a store root when joined as path segments.
+pub(crate) fn is_valid_package_name(name: &str) -> bool {
+    if name.is_empty()
+        || name.starts_with('/')
+        || name.ends_with('/')
+        || name.contains('\\')
+        || name.contains('|')
+        || name.contains(':')
+        || name.chars().any(char::is_control)
+    {
+        return false;
+    }
+
+    let is_safe_segment = |seg: &str| !seg.is_empty() && seg != "." && seg != "..";
+    let mut parts = name.split('/');
+    match (parts.next(), parts.next(), parts.next()) {
+        (Some(pkg), None, None) => is_safe_segment(pkg) && !pkg.starts_with('@'),
+        (Some(scope), Some(pkg), None) => {
+            scope.starts_with('@')
+                && scope.len() > 1
+                && is_safe_segment(&scope[1..])
+                && is_safe_segment(pkg)
+                && !pkg.starts_with('@')
+        }
+        _ => false,
+    }
+}
+
 /// Return `true` when `path` ends strictly at a package directory directly under
 /// a `node_modules/` segment (`.../node_modules/<pkg>` or `.../node_modules/@scope/<pkg>`).
 /// Rejects `..`, Windows prefixes, bare `node_modules`, bare `node_modules/@scope`,
@@ -382,5 +411,44 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn test_package_name_validation() {
+        for ok in ["lodash", "react-dom", "a.b_c", "@scope/pkg", "@utoo/web"] {
+            assert!(is_valid_package_name(ok), "expected valid name: {ok:?}");
+        }
+
+        for bad in [
+            "",
+            ".",
+            "..",
+            "../evil",
+            "../../escape",
+            "/abs",
+            "/etc/passwd",
+            "@scope",
+            "@/pkg",
+            "@./pkg",
+            "@../pkg",
+            "@scope/..",
+            "@scope/.",
+            "@scope/../evil",
+            "@scope/pkg/sub",
+            "a/b",
+            "foo/",
+            "/foo",
+            "@a/@b",
+            "a\\b",
+            "a|b",
+            "C:foo",
+            "foo\0bar",
+            "foo\nbar",
+        ] {
+            assert!(
+                !is_valid_package_name(bad),
+                "expected rejected name: {bad:?}"
+            );
+        }
     }
 }

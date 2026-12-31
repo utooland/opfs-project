@@ -7,6 +7,7 @@ use bytes::Bytes;
 use crate::archive;
 use crate::config::Config;
 use crate::error::OpfsError;
+use crate::path_util::is_valid_package_name;
 
 /// Manages the tgz file store on OPFS.
 pub struct Store {
@@ -38,9 +39,32 @@ impl Store {
     }
 
     /// Compute the OPFS path where a package tgz is stored.
+    ///
+    /// Invalid or traversal package names are confined inside `self.root` under
+    /// an `_invalid/<hash>` directory so direct callers can never escape the store.
     pub fn tgz_path(&self, name: &str, tgz_url: &str) -> PathBuf {
-        let file_name = tgz_url.rsplit('/').next().unwrap_or("package.tgz");
-        self.root.join(name).join("-").join(file_name)
+        let raw_file_name = tgz_url.rsplit('/').next().unwrap_or("package.tgz");
+        let file_name = if raw_file_name.is_empty()
+            || raw_file_name == "."
+            || raw_file_name == ".."
+            || raw_file_name.contains('\\')
+            || raw_file_name.chars().any(char::is_control)
+        {
+            "package.tgz"
+        } else {
+            raw_file_name
+        };
+
+        if is_valid_package_name(name) {
+            self.root.join(name).join("-").join(file_name)
+        } else {
+            let digest = archive::sig_md5(name.as_bytes());
+            self.root
+                .join("_invalid")
+                .join(&digest[..16])
+                .join("-")
+                .join(file_name)
+        }
     }
 
     /// Check whether a legacy `.tgz` file for a package is already on disk.
@@ -131,5 +155,27 @@ mod tests {
         assert!(!store.is_cached("pkg", tgz_url).await);
 
         remove_dir_all_if_exists(base).await;
+    }
+
+    #[wasm_bindgen_test]
+    fn test_tgz_path_never_escapes_store_root() {
+        let root = Path::new("/proj/stores");
+        let store = Store::new(&Config {
+            store_root: root.to_path_buf(),
+            ..Config::default()
+        });
+        assert_eq!(
+            store.tgz_path("@scope/pkg", "https://r.example/@scope/pkg/-/pkg-1.0.0.tgz"),
+            root.join("@scope/pkg/-/pkg-1.0.0.tgz")
+        );
+        for evil in ["../../escape", "/etc/passwd", "@scope/../evil", "a\\b"] {
+            let path = store.tgz_path(evil, "https://r.example/x/..");
+            let normalized = crate::path_util::lexical_normalize(&path);
+            assert!(
+                normalized.starts_with(root),
+                "tgz_path escaped store root for {evil:?}: {}",
+                normalized.display()
+            );
+        }
     }
 }

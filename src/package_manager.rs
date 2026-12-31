@@ -19,8 +19,8 @@ use crate::fuse_fs::FuseFs;
 use crate::pack::{self, PackWriteError};
 use crate::package_lock::{LockPackage, PackageLock};
 use crate::path_util::{
-    absolutize, is_valid_lockfile_target, lexical_normalize, normalize_workspace_entry_key,
-    resolve_workspace_link_target,
+    absolutize, is_valid_lockfile_target, is_valid_package_name, lexical_normalize,
+    normalize_workspace_entry_key, resolve_workspace_link_target,
 };
 use crate::store::Store;
 
@@ -291,6 +291,11 @@ fn build_install_plan(
         }
 
         let name = pkg.get_name(path).into_owned();
+        if !is_valid_package_name(&name) {
+            return Err(OpfsError::Other(format!(
+                "invalid package name {name:?} for lockfile target {path}"
+            )));
+        }
         let version = pkg.get_version().into_owned();
         let tgz_url = match &pkg.resolved {
             Some(u) => u.clone(),
@@ -669,7 +674,8 @@ async fn try_migrate_legacy_tgz(
         &group.name,
         &group.tgz_url,
         &hash_source[..16],
-    );
+    )
+    .ok()?;
 
     let write_res = {
         let _ex = extract_sem
@@ -721,12 +727,12 @@ async fn install_package_group_to_pack(
     let expected_fp =
         archive::integrity_fingerprint(group.integrity.as_deref(), group.shasum.as_deref());
     let has_hash = expected_fp != "none";
-    let ref_path = pack::pack_ref_path(store.root(), &group.name, &group.tgz_url);
+    let ref_path = pack::pack_ref_path(store.root(), &group.name, &group.tgz_url)?;
 
     let cached_pack = if has_hash {
         let hash = archive::sig_md5(expected_fp.as_bytes());
         let pack_path =
-            pack::pack_path_for_hash(store.root(), &group.name, &group.tgz_url, &hash[..16]);
+            pack::pack_path_for_hash(store.root(), &group.name, &group.tgz_url, &hash[..16])?;
         if pack::has_valid_pack(&pack_path, &expected_fp).await {
             Some(pack_path)
         } else {
@@ -824,7 +830,7 @@ async fn install_package_group_to_pack(
                 &group.name,
                 &group.tgz_url,
                 &hash_source[..16],
-            );
+            )?;
 
             let write_res = {
                 let _ex = extract_sem
@@ -1076,6 +1082,31 @@ mod tests {
                 .omitted_targets
                 .contains(&"node_modules/dev-opt-native".to_string())
         );
+
+        // Adversarial pkg.name values must be rejected during install planning.
+        for bad_name in ["../../escape", "/abs", "@scope/../evil", "a\\\\b", "a/b/c"] {
+            let bad_json = format!(
+                r#"{{
+                    "name": "pack-lock",
+                    "version": "1.0.0",
+                    "lockfileVersion": 3,
+                    "requires": true,
+                    "packages": {{
+                        "": {{ "name": "pack-lock", "version": "1.0.0" }},
+                        "node_modules/victim": {{
+                            "name": "{bad_name}",
+                            "version": "1.0.0",
+                            "resolved": "https://r/victim.tgz"
+                        }}
+                    }}
+                }}"#
+            );
+            let bad_lock = PackageLock::from_json(&bad_json).unwrap();
+            assert!(
+                build_install_plan(&bad_lock, &[], cwd).is_err(),
+                "expected invalid package name to be rejected: {bad_name}"
+            );
+        }
     }
 
     #[wasm_bindgen_test]

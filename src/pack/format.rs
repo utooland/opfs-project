@@ -9,7 +9,7 @@ use std::path::{Component, Path, PathBuf};
 use data_encoding::HEXLOWER;
 use sha2::{Digest, Sha256};
 
-use crate::path_util::{has_disallowed_tar_prefix, normalize_rel_path};
+use crate::path_util::{has_disallowed_tar_prefix, is_valid_package_name, normalize_rel_path};
 
 pub(crate) const PACK_MAGIC: [u8; 4] = *b"OPPK";
 pub(crate) const PACK_VERSION: u32 = 1;
@@ -177,6 +177,17 @@ pub(crate) fn pack_stem(tgz_url: &str) -> String {
     }
 }
 
+fn validate_pack_package_name(name: &str) -> io::Result<()> {
+    if is_valid_package_name(name) {
+        Ok(())
+    } else {
+        Err(Error::new(
+            ErrorKind::InvalidInput,
+            format!("invalid package name for store path: {name:?}"),
+        ))
+    }
+}
+
 #[cfg_attr(
     not(all(target_family = "wasm", target_os = "unknown")),
     allow(dead_code)
@@ -186,26 +197,28 @@ pub(crate) fn pack_path_for_hash(
     name: &str,
     tgz_url: &str,
     hash16: &str,
-) -> PathBuf {
+) -> io::Result<PathBuf> {
+    validate_pack_package_name(name)?;
     let stem = pack_stem(tgz_url);
-    store_root
+    Ok(store_root
         .join(name)
         .join("-")
-        .join(format!("{stem}-{hash16}.pack"))
+        .join(format!("{stem}-{hash16}.pack")))
 }
 
 #[cfg_attr(
     not(all(target_family = "wasm", target_os = "unknown")),
     allow(dead_code)
 )]
-pub(crate) fn pack_ref_path(store_root: &Path, name: &str, tgz_url: &str) -> PathBuf {
+pub(crate) fn pack_ref_path(store_root: &Path, name: &str, tgz_url: &str) -> io::Result<PathBuf> {
+    validate_pack_package_name(name)?;
     let stem = pack_stem(tgz_url);
     let url_digest = Sha256::digest(tgz_url.as_bytes());
     let url_hash16 = HEXLOWER.encode(&url_digest[..8]);
-    store_root
+    Ok(store_root
         .join(name)
         .join("-")
-        .join(format!("{stem}-{url_hash16}.pack.ref"))
+        .join(format!("{stem}-{url_hash16}.pack.ref")))
 }
 
 /// Strip the top-level wrapper segment (e.g. `package/` or `./package/`).
@@ -1005,19 +1018,49 @@ mod tests {
     #[test]
     fn test_pack_ref_path_hashes_full_url_including_query() {
         let root = Path::new("/stores");
-        let a = pack_ref_path(root, "pkg", "https://cdn.example.com/pkg-1.0.0.tgz?token=a");
-        let a_again = pack_ref_path(root, "pkg", "https://cdn.example.com/pkg-1.0.0.tgz?token=a");
-        let b = pack_ref_path(root, "pkg", "https://cdn.example.com/pkg-1.0.0.tgz?token=b");
+        let a =
+            pack_ref_path(root, "pkg", "https://cdn.example.com/pkg-1.0.0.tgz?token=a").unwrap();
+        let a_again =
+            pack_ref_path(root, "pkg", "https://cdn.example.com/pkg-1.0.0.tgz?token=a").unwrap();
+        let b =
+            pack_ref_path(root, "pkg", "https://cdn.example.com/pkg-1.0.0.tgz?token=b").unwrap();
         let c = pack_ref_path(
             root,
             "pkg",
             "https://other.example.com/pkg-1.0.0.tgz?token=a",
-        );
+        )
+        .unwrap();
 
         assert_eq!(a, a_again);
         assert_ne!(a, b);
         assert_ne!(a, c);
         assert!(a.to_string_lossy().ends_with(".pack.ref"));
+    }
+
+    #[test]
+    fn test_pack_paths_reject_traversal_package_names() {
+        let root = Path::new("/stores");
+        assert!(
+            pack_path_for_hash(root, "@scope/pkg", "https://r/pkg.tgz", "0123456789abcdef").is_ok()
+        );
+        assert!(pack_ref_path(root, "@scope/pkg", "https://r/pkg.tgz").is_ok());
+
+        for bad in ["../../escape", "/abs", "@scope/../evil", "a\\b", "foo\0bar"] {
+            assert_eq!(
+                pack_path_for_hash(root, bad, "https://r/pkg.tgz", "0123456789abcdef")
+                    .unwrap_err()
+                    .kind(),
+                ErrorKind::InvalidInput,
+                "expected pack_path_for_hash to reject {bad:?}"
+            );
+            assert_eq!(
+                pack_ref_path(root, bad, "https://r/pkg.tgz")
+                    .unwrap_err()
+                    .kind(),
+                ErrorKind::InvalidInput,
+                "expected pack_ref_path to reject {bad:?}"
+            );
+        }
     }
 
     #[test]
