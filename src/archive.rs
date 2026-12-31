@@ -59,6 +59,24 @@ pub fn verify_integrity(
     VerifyResult::NoHashAvailable
 }
 
+/// Canonical cache fingerprint matching [`verify_integrity`] precedence:
+/// 1. `sha512-...` from `integrity`
+/// 2. `sha1-<shasum>` from `shasum`
+/// 3. `"none"` when no supported hash is available
+pub(crate) fn integrity_fingerprint(integrity: Option<&str>, shasum: Option<&str>) -> String {
+    if let Some(integrity_str) = integrity
+        && integrity_str.starts_with("sha512-")
+    {
+        return integrity_str.to_string();
+    }
+
+    if let Some(expected) = shasum {
+        return format!("sha1-{expected}");
+    }
+
+    "none".to_string()
+}
+
 /// A single file entry for creating archives.
 #[derive(Debug, Clone)]
 pub struct PackFile {
@@ -150,6 +168,24 @@ mod tests {
             verify_integrity(b"x", None, None),
             VerifyResult::NoHashAvailable
         );
+    }
+
+    #[wasm_bindgen_test]
+    fn test_integrity_fingerprint_precedence() {
+        assert_eq!(
+            integrity_fingerprint(Some("sha512-abc"), Some("deadbeef")),
+            "sha512-abc"
+        );
+        assert_eq!(
+            integrity_fingerprint(Some("sha256-ignored"), Some("deadbeef")),
+            "sha1-deadbeef"
+        );
+        assert_eq!(
+            integrity_fingerprint(None, Some("deadbeef")),
+            "sha1-deadbeef"
+        );
+        assert_eq!(integrity_fingerprint(Some("sha256-ignored"), None), "none");
+        assert_eq!(integrity_fingerprint(None, None), "none");
     }
 
     #[wasm_bindgen_test]

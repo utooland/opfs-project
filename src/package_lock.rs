@@ -23,7 +23,13 @@ pub struct LockPackage {
     pub peer: Option<bool>,
     pub dev: Option<bool>,
     pub optional: Option<bool>,
-    #[serde(default, rename = "devOptional", skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<bool>,
+    #[serde(
+        default,
+        rename = "devOptional",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub dev_optional: Option<bool>,
     #[serde(rename = "hasInstallScript")]
     pub has_install_script: Option<bool>,
