@@ -1,0 +1,24 @@
+src/package_manager.rs
+  s_f13743a9080945::t_142e3367f67be8 370,384
+  s_f13743a9080945::t_5f84c9ee7dbcf7 360-369,371-383,385-408,411,414,424-428,515-534,595-616,1829,1831,1841,1843,1852-1853,1865-1872,1889-1909,1953-1962,1971-1981
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.3",
+  "base_commit_sha": "265fdbd1629e252a813a29887a14b18db0969088",
+  "prompts": {},
+  "sessions": {
+    "s_f13743a9080945": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "27b33001-d96c-48b9-b6dc-6984cedfc646",
+        "model": "gemini-4-neon-high"
+      },
+      "human_author": "bshy522 <bshy522@gmail.com>"
+    }
+  },
+  "trace_turns": {
+    "t_142e3367f67be8": 5,
+    "t_5f84c9ee7dbcf7": 5
+  }
+}
