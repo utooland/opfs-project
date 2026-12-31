@@ -558,6 +558,7 @@ pub(crate) async fn install(
     ctx: &InstallContext,
 ) -> Result<(), OpfsError> {
     let cwd = lexical_normalize(&ctx.cwd);
+    let store = &store.at_cwd(&cwd);
     let plan = build_install_plan(lock, &opts.omit, &cwd)?;
     if plan.groups.is_empty() && plan.workspace_links.is_empty() && plan.omitted_targets.is_empty()
     {
@@ -684,7 +685,7 @@ pub(crate) async fn install(
             nested_roots,
             &plan.active_abs_targets,
             &cwd,
-            &absolutize(store.root(), &cwd),
+            store.root(),
         )
         .await?;
         prune_link_dirs(fuse, &cwd, obsolete, false).await?;
@@ -697,13 +698,19 @@ pub(crate) async fn install(
     Ok(())
 }
 
-async fn resolve_existing_pack_ref(ref_path: &Path, expected_fp: &str) -> Option<PathBuf> {
+async fn resolve_existing_pack_ref(
+    ref_path: &Path,
+    expected_fp: &str,
+    cwd: &Path,
+) -> Option<PathBuf> {
     let content = tokio_fs_ext::read_to_string(ref_path).await.ok()?;
     let line = content.lines().next()?.trim();
     if line.is_empty() {
         return None;
     }
-    let candidate = PathBuf::from(line);
+    // Older references can contain a relative path. The cache and its
+    // invalidation prefixes must use the same normalized absolute key.
+    let candidate = absolutize(Path::new(line), cwd);
     if pack::has_valid_pack(&candidate, expected_fp).await {
         Some(candidate)
     } else {
@@ -862,7 +869,7 @@ async fn install_package_group_to_pack(
             None
         }
     } else {
-        resolve_existing_pack_ref(&ref_path, &expected_fp).await
+        resolve_existing_pack_ref(&ref_path, &expected_fp, cwd).await
     };
 
     let cached_or_migrated = if let Some(pack_path) = cached_pack {
@@ -971,12 +978,16 @@ async fn install_package_group_to_pack(
                 Ok(()) => {
                     fuse.evict_pack(&pack_path);
                     if !has_hash {
-                        if let Some(parent) = ref_path.parent() {
-                            let _ = tokio_fs_ext::create_dir_all(parent).await;
-                        }
-                        let _ =
-                            tokio_fs_ext::write(&ref_path, format!("{}\n", pack_path.display()))
-                                .await;
+                        // The pack writer already created the shared parent directory.
+                        // Without a reference a no-hash install cannot reuse this pack.
+                        tokio_fs_ext::write(&ref_path, format!("{}\n", pack_path.display()))
+                            .await
+                            .map_err(|e| {
+                                OpfsError::Io(std::io::Error::new(
+                                    e.kind(),
+                                    format!("failed to publish {}: {e}", ref_path.display()),
+                                ))
+                            })?;
                     }
                     written_path = Some(pack_path);
                     break;
@@ -2502,6 +2513,80 @@ mod tests {
         proj_a.set_cwd(&prev_a);
         proj_b.set_cwd(&prev_b);
         let _ = tokio_fs_ext::remove_dir_all(base).await;
+    }
+
+    #[wasm_bindgen_test]
+    async fn test_relative_store_and_no_hash_reference_publication() {
+        use crate::archive::{PackFile, gzip};
+        use crate::{Config, OpfsProject};
+        use serde_json::json;
+
+        let root = Path::new("/test_relative_store_ref");
+        let project = OpfsProject::new(Config {
+            store_root: PathBuf::from("stores"),
+            download_retries: 1,
+            ..Default::default()
+        });
+        let previous = project.cwd();
+        let _ = project.remove_dir_all(root).await;
+        project.create_dir_all(root).await.unwrap();
+        project.set_cwd(root);
+        let bytes = gzip(&[PackFile::new("package/index.js", b"demo".to_vec())]).unwrap();
+        let parts = js_sys::Array::of1(&js_sys::Uint8Array::from(bytes.as_slice()));
+        let blob = web_sys::Blob::new_with_u8_array_sequence(&parts).unwrap();
+        let url = web_sys::Url::create_object_url_with_blob(&blob).unwrap();
+        let data = json!({
+            "name": "project", "version": "1.0.0", "lockfileVersion": 3, "requires": true,
+            "packages": { "node_modules/demo": { "resolved": url } }
+        });
+        let lock = PackageLock::from_json(&data.to_string()).unwrap();
+        let reference = pack::pack_ref_path(&root.join("stores"), "demo", &url).unwrap();
+        let link = root.join("node_modules/demo/fuse.link");
+        let file = root.join("node_modules/demo/index.js");
+        project.create_dir_all(&reference).await.unwrap();
+        let err = project
+            .install(&lock, &InstallOptions::default())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, OpfsError::Io(_)), "{err}");
+        assert!(err.to_string().contains(".pack.ref"));
+        assert!(tokio_fs_ext::metadata(&link).await.is_err());
+
+        project.remove_dir(&reference).await.unwrap();
+        project
+            .install(&lock, &InstallOptions::default())
+            .await
+            .unwrap();
+        let target = tokio_fs_ext::read_to_string(&link).await.unwrap();
+        let path = Path::new(target.trim());
+        assert!(path.starts_with(root.join("stores")));
+        assert_eq!(
+            tokio_fs_ext::read_to_string(&reference).await.unwrap(),
+            target
+        );
+        // Revoke the download so a cache miss on reinstall is observable.
+        web_sys::Url::revoke_object_url(&url).unwrap();
+        // Reinstall from a legacy relative reference and check warm eviction.
+        project
+            .write(
+                &reference,
+                path.strip_prefix(root).unwrap().to_str().unwrap(),
+            )
+            .await
+            .unwrap();
+        project
+            .install(&lock, &InstallOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(tokio_fs_ext::read_to_string(&link).await.unwrap(), target);
+        assert_eq!(project.read(&file).await.unwrap().as_ref(), b"demo");
+        project.remove_file(path).await.unwrap();
+        assert_eq!(
+            project.read(&file).await.unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
+        project.set_cwd(previous);
+        project.remove_dir_all(root).await.unwrap();
     }
 
     #[wasm_bindgen_test]

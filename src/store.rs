@@ -7,7 +7,7 @@ use bytes::Bytes;
 use crate::archive;
 use crate::config::Config;
 use crate::error::OpfsError;
-use crate::path_util::is_valid_package_name;
+use crate::path_util::{absolutize, is_valid_package_name};
 
 /// Manages the tgz file store on OPFS.
 pub struct Store {
@@ -28,6 +28,14 @@ impl Store {
     /// Return the store root path.
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// Resolve a relative store once per install, using the same cwd as the lock targets.
+    pub(crate) fn at_cwd(&self, cwd: &Path) -> Self {
+        Self {
+            root: absolutize(&self.root, cwd),
+            ..*self
+        }
     }
 
     pub(crate) fn download_retries(&self) -> u32 {
