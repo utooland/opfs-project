@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 #[cfg(test)]
 use std::sync::atomic::AtomicUsize;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use bytes::Bytes;
 use futures::FutureExt;
@@ -27,9 +27,11 @@ use crate::pack::{
 };
 use crate::path_util::{absolutize, normalize_rel_path};
 
-const ROOT_EXTRA_UNKNOWN: u8 = 0;
-const ROOT_EXTRA_FALSE: u8 = 1;
-const ROOT_EXTRA_TRUE: u8 = 2;
+// Low bits hold the hint. The rest count mutations, including true -> true writes.
+const ROOT_EXTRA_MASK: u64 = 0b11;
+const ROOT_EXTRA_UNKNOWN: u64 = 0;
+const ROOT_EXTRA_FALSE: u64 = 1;
+const ROOT_EXTRA_TRUE: u64 = 2;
 const MAX_FUSE_LINK_DEPTH: usize = 8;
 
 /// Kind of external filesystem mutation passed to [`OpfsProject::invalidate_path`].
@@ -71,11 +73,14 @@ fn parse_fuse_link_with_kind(content: &str) -> Option<(FuseLink, bool)> {
 }
 
 fn format_fuse_link_content(target_dir: &Path, is_pack: bool) -> String {
-    if is_pack {
-        format!("{}\n", target_dir.display())
+    let tag = if !is_pack {
+        "|dir"
+    } else if target_dir.extension().is_some_and(|ext| ext == "pack") {
+        ""
     } else {
-        format!("{}|dir\n", target_dir.display())
-    }
+        "|pack"
+    };
+    format!("{}{tag}\n", target_dir.display())
 }
 
 impl FuseLink {
@@ -106,7 +111,7 @@ impl FuseLink {
         format_fuse_link_content(&self.target_dir, false)
     }
 
-    /// Serialize as a `.pack` archive `fuse.link` entry (`<path>\n`).
+    /// Serialize as a pack entry, retaining `|pack` when the extension is ambiguous.
     pub fn to_pack_content(&self) -> String {
         format_fuse_link_content(&self.target_dir, true)
     }
@@ -139,7 +144,7 @@ pub(crate) enum WriteTarget {
 struct CachedFuseLink {
     link: Arc<FuseLink>,
     is_pack: bool,
-    root_has_extra: AtomicU8,
+    root_has_extra: AtomicU64,
     extra_probe_lock: AsyncMutex<()>,
 }
 
@@ -153,8 +158,34 @@ impl CachedFuseLink {
         Self {
             link,
             is_pack,
-            root_has_extra: AtomicU8::new(state),
+            root_has_extra: AtomicU64::new(state),
             extra_probe_lock: AsyncMutex::new(()),
+        }
+    }
+
+    // Mutations are serialized by the links lock. An async probe can only
+    // change the hint, never the mutation counter.
+    fn mark_extra_change(&self, hint: u64) {
+        let version = self.root_has_extra.load(Ordering::Relaxed) & !ROOT_EXTRA_MASK;
+        let next = version.wrapping_add(ROOT_EXTRA_MASK + 1);
+        self.root_has_extra.store(next | hint, Ordering::Release);
+    }
+
+    fn publish_extra_probe(&self, before: u64, has_extra: bool) -> bool {
+        let hint = if has_extra {
+            ROOT_EXTRA_TRUE
+        } else {
+            ROOT_EXTRA_FALSE
+        };
+        match self.root_has_extra.compare_exchange(
+            before,
+            (before & !ROOT_EXTRA_MASK) | hint,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => has_extra,
+            // A newer mutation wins. Unknown must allow a physical lookup.
+            Err(current) => current & ROOT_EXTRA_MASK != ROOT_EXTRA_FALSE,
         }
     }
 }
@@ -286,9 +317,7 @@ impl FuseFs {
                         && let Some(fuse_dir) = fuse_link_path.parent()
                         && affected_ancestors.contains(fuse_dir)
                     {
-                        entry
-                            .root_has_extra
-                            .store(ROOT_EXTRA_UNKNOWN, Ordering::Release);
+                        entry.mark_extra_change(ROOT_EXTRA_UNKNOWN);
                     }
                     true
                 });
@@ -352,9 +381,7 @@ impl FuseFs {
             if ancestor_link != fuse_link_path
                 && let Some(LinkState::Present(entry)) = links.get(&ancestor_link)
             {
-                entry
-                    .root_has_extra
-                    .store(ROOT_EXTRA_TRUE, Ordering::Release);
+                entry.mark_extra_change(ROOT_EXTRA_TRUE);
             }
         }
         links.insert(fuse_link_path, LinkState::Present(cached));
@@ -692,6 +719,7 @@ impl FuseFs {
             return Ok(FuseOutcome::Hit(target_entries));
         }
 
+        let before = resolved.entry.root_has_extra.load(Ordering::Acquire);
         match read_dir_direct(prepared).await {
             Ok(original) => {
                 let has_extra_files = original
@@ -700,10 +728,7 @@ impl FuseFs {
 
                 if !has_extra_files {
                     if resolved.relative.as_os_str().is_empty() {
-                        resolved
-                            .entry
-                            .root_has_extra
-                            .store(ROOT_EXTRA_FALSE, Ordering::Release);
+                        resolved.entry.publish_extra_probe(before, false);
                     }
                     return Ok(FuseOutcome::Hit(target_entries));
                 }
@@ -892,9 +917,7 @@ impl FuseFs {
                 match state {
                     LinkState::Present(entry) => {
                         if normalized_path.starts_with(fuse_dir) {
-                            entry
-                                .root_has_extra
-                                .store(ROOT_EXTRA_TRUE, Ordering::Release);
+                            entry.mark_extra_change(ROOT_EXTRA_TRUE);
                         }
                         true
                     }
@@ -939,14 +962,15 @@ impl FuseFs {
     // ── private ──────────────────────────────────────────────────────
 
     async fn ensure_root_has_extra(&self, fuse_dir: &Path, entry: &CachedFuseLink) -> bool {
-        match entry.root_has_extra.load(Ordering::Acquire) {
+        match entry.root_has_extra.load(Ordering::Acquire) & ROOT_EXTRA_MASK {
             ROOT_EXTRA_FALSE => return false,
             ROOT_EXTRA_TRUE => return true,
             _ => {}
         }
 
         let _guard = entry.extra_probe_lock.lock().await;
-        match entry.root_has_extra.load(Ordering::Acquire) {
+        let before = entry.root_has_extra.load(Ordering::Acquire);
+        match before & ROOT_EXTRA_MASK {
             ROOT_EXTRA_FALSE => return false,
             ROOT_EXTRA_TRUE => return true,
             _ => {}
@@ -959,17 +983,10 @@ impl FuseFs {
             Ok(entries) => entries
                 .iter()
                 .any(|e| e.file_name().to_string_lossy() != "fuse.link"),
-            Err(_) => false,
+            // A transient enumeration error does not prove the directory is empty.
+            Err(_) => return true,
         };
-        entry.root_has_extra.store(
-            if has_extra {
-                ROOT_EXTRA_TRUE
-            } else {
-                ROOT_EXTRA_FALSE
-            },
-            Ordering::Release,
-        );
-        has_extra
+        entry.publish_extra_probe(before, has_extra)
     }
 
     async fn resolve(&self, path: &Path) -> Result<Option<Resolved>> {
@@ -1231,6 +1248,14 @@ mod tests {
             FuseLink::parse_with_kind(&dot_pack_dir.to_pack_content()).unwrap();
         assert_eq!(parsed_pack.target_dir, dot_pack_dir.target_dir);
         assert!(is_pack);
+        let (archive, _) = FuseLink::parse_with_kind("/stores/demo.bin|pack\n").unwrap();
+        let encoded = archive.to_pack_content();
+        assert_eq!(encoded, "/stores/demo.bin|pack\n");
+        assert!(FuseLink::parse_with_kind(&encoded).unwrap().1);
+        assert_eq!(
+            dot_pack_dir.to_pack_content(),
+            format!("{}\n", dot_pack_dir.target_dir.display())
+        );
     }
 
     #[wasm_bindgen_test]
@@ -1418,7 +1443,7 @@ mod tests {
                 panic!("parent link missing from cache");
             };
             assert_eq!(
-                entry.root_has_extra.load(Ordering::Acquire),
+                entry.root_has_extra.load(Ordering::Acquire) & ROOT_EXTRA_MASK,
                 ROOT_EXTRA_TRUE,
                 "nested create_fuse_link_with_hint must mark cached ancestor root_has_extra"
             );
@@ -1440,6 +1465,22 @@ mod tests {
 
         fs.clear();
         let _ = tokio_fs_ext::remove_dir_all(base).await;
+    }
+
+    #[wasm_bindgen_test]
+    fn test_stale_extra_probes_cannot_hide_new_files() {
+        let link = Arc::new(FuseLink {
+            target_dir: PathBuf::from("/stores/test.pack"),
+        });
+        for hint in [None, Some(true)] {
+            let entry = CachedFuseLink::new(Arc::clone(&link), true, hint);
+            let snapshot = entry.root_has_extra.load(Ordering::Acquire);
+            entry.mark_extra_change(ROOT_EXTRA_TRUE);
+            assert!(entry.publish_extra_probe(snapshot, false));
+            let current = entry.root_has_extra.load(Ordering::Acquire);
+            assert_eq!(current & ROOT_EXTRA_MASK, ROOT_EXTRA_TRUE);
+            assert!(!entry.publish_extra_probe(current, false));
+        }
     }
 
     #[wasm_bindgen_test]
