@@ -8,7 +8,7 @@ use tokio_fs_ext::DirEntry;
 
 use crate::config::Config;
 use crate::error::OpfsError;
-use crate::fuse_fs::{FuseFs, FuseOutcome, MutationKind};
+use crate::fuse_fs::{FuseFs, FuseOutcome, MutationKind, WriteTarget};
 use crate::package_lock::PackageLock;
 use crate::package_manager::{self, InstallContext, InstallOptions};
 use crate::path_util::absolutize;
@@ -110,10 +110,30 @@ impl OpfsProject {
     // ── fuse-aware mutations ─────────────────────────────────────────
 
     /// Write file content and invalidate affected caches.
+    ///
+    /// Writes targeting files through validated workspace `fuse.link` aliases are
+    /// routed to the underlying workspace target; attempts to overwrite existing
+    /// entries inside immutable `.pack` archives or shared legacy store directories
+    /// are rejected with `PermissionDenied` (or `IsADirectory`).
     pub async fn write(&self, path: impl AsRef<Path>, content: impl AsRef<[u8]>) -> Result<()> {
         let prepared = self.prepare_path(path.as_ref());
-        tokio_fs_ext::write(&prepared, content).await?;
-        self.invalidate_prepared(&prepared, MutationKind::Write);
+        let cwd = crate::path_util::lexical_normalize(&self.cwd());
+        let store_root = self.prepare_path(self.store.root());
+        match self
+            .fuse_fs
+            .resolve_write_target(&prepared, &cwd, &store_root)
+            .await?
+        {
+            WriteTarget::Direct => {
+                tokio_fs_ext::write(&prepared, content).await?;
+                self.invalidate_prepared(&prepared, MutationKind::Write);
+            }
+            WriteTarget::Routed(target_path) => {
+                tokio_fs_ext::write(&target_path, content).await?;
+                self.invalidate_prepared(&target_path, MutationKind::Write);
+                self.invalidate_prepared(&prepared, MutationKind::Write);
+            }
+        }
         Ok(())
     }
 
@@ -142,24 +162,54 @@ impl OpfsProject {
     }
 
     /// Remove a file and invalidate affected caches.
+    ///
+    /// Rejects directories with `ErrorKind::IsADirectory` instead of removing them.
     pub async fn remove_file(&self, path: impl AsRef<Path>) -> Result<()> {
         let prepared = self.prepare_path(path.as_ref());
+        if let Ok(meta) = tokio_fs_ext::metadata(&prepared).await
+            && meta.is_dir()
+        {
+            return Err(Error::new(
+                ErrorKind::IsADirectory,
+                format!("is a directory: {}", prepared.display()),
+            ));
+        }
         tokio_fs_ext::remove_file(&prepared).await?;
         self.invalidate_prepared(&prepared, MutationKind::Remove);
         Ok(())
     }
 
     /// Remove an empty directory and invalidate affected caches.
+    ///
+    /// Rejects non-directories with `ErrorKind::NotADirectory` instead of removing files.
     pub async fn remove_dir(&self, path: impl AsRef<Path>) -> Result<()> {
         let prepared = self.prepare_path(path.as_ref());
+        if let Ok(meta) = tokio_fs_ext::metadata(&prepared).await
+            && !meta.is_dir()
+        {
+            return Err(Error::new(
+                ErrorKind::NotADirectory,
+                format!("not a directory: {}", prepared.display()),
+            ));
+        }
         tokio_fs_ext::remove_dir(&prepared).await?;
         self.invalidate_prepared(&prepared, MutationKind::Remove);
         Ok(())
     }
 
     /// Recursively remove a directory tree and invalidate affected caches.
+    ///
+    /// Rejects non-directories with `ErrorKind::NotADirectory` instead of removing files.
     pub async fn remove_dir_all(&self, path: impl AsRef<Path>) -> Result<()> {
         let prepared = self.prepare_path(path.as_ref());
+        if let Ok(meta) = tokio_fs_ext::metadata(&prepared).await
+            && !meta.is_dir()
+        {
+            return Err(Error::new(
+                ErrorKind::NotADirectory,
+                format!("not a directory: {}", prepared.display()),
+            ));
+        }
         tokio_fs_ext::remove_dir_all(&prepared).await?;
         self.invalidate_prepared(&prepared, MutationKind::Remove);
         Ok(())
@@ -414,5 +464,157 @@ mod tests {
 
         project.remove_dir_all(base).await.unwrap();
         assert!(project.metadata(&pkg_link).await.is_err());
+    }
+
+    #[wasm_bindgen_test]
+    async fn test_workspace_alias_write_routing_readonly_guards_and_remove_entry_kinds() {
+        let base = Path::new("/test_ws_alias_write_and_remove_kinds");
+        let _ = tokio_fs_ext::remove_dir_all(base).await;
+
+        let cwd = base.join("proj");
+        let store_root = base.join("stores");
+        let ws_dir = cwd.join("packages/demo");
+        let ws_link = cwd.join("node_modules/demo");
+        let pack_path = store_root.join("ro/-/ro-1.0.0.pack");
+        let pack_link = cwd.join("node_modules/ro");
+        let legacy_dir = store_root.join("legacy/-/legacy-1.0.0");
+        let legacy_link = cwd.join("node_modules/legacy");
+
+        tokio_fs_ext::create_dir_all(&ws_dir).await.unwrap();
+        tokio_fs_ext::write(ws_dir.join("index.js"), b"old")
+            .await
+            .unwrap();
+        tokio_fs_ext::create_dir_all(&ws_link).await.unwrap();
+        tokio_fs_ext::write(
+            ws_link.join("fuse.link"),
+            format!("{}|dir\n", ws_dir.display()),
+        )
+        .await
+        .unwrap();
+
+        let tgz = crate::archive::gzip(&[crate::archive::PackFile::new(
+            "package/index.js",
+            b"PACK_RO".to_vec(),
+        )])
+        .unwrap();
+        crate::pack::stream_tgz_to_pack(&tgz, &pack_path, "fp-ro")
+            .await
+            .unwrap();
+        tokio_fs_ext::create_dir_all(&pack_link).await.unwrap();
+        tokio_fs_ext::write(
+            pack_link.join("fuse.link"),
+            format!("{}\n", pack_path.display()),
+        )
+        .await
+        .unwrap();
+
+        tokio_fs_ext::create_dir_all(&legacy_dir).await.unwrap();
+        tokio_fs_ext::write(legacy_dir.join("index.js"), b"LEGACY_RO")
+            .await
+            .unwrap();
+        tokio_fs_ext::create_dir_all(&legacy_link).await.unwrap();
+        tokio_fs_ext::write(
+            legacy_link.join("fuse.link"),
+            format!("{}|dir\n", legacy_dir.display()),
+        )
+        .await
+        .unwrap();
+
+        let project = OpfsProject::new(Config {
+            store_root: store_root.clone(),
+            ..Config::default()
+        });
+        let prev_cwd = project.cwd();
+        project.set_cwd(&cwd);
+
+        // 1. Writing through workspace alias updates underlying workspace file so both paths see "new".
+        assert_eq!(
+            &project.read("node_modules/demo/index.js").await.unwrap()[..],
+            b"old"
+        );
+        project
+            .write("node_modules/demo/index.js", b"new")
+            .await
+            .unwrap();
+        assert_eq!(
+            &project.read("node_modules/demo/index.js").await.unwrap()[..],
+            b"new"
+        );
+        assert_eq!(
+            &project.read("packages/demo/index.js").await.unwrap()[..],
+            b"new"
+        );
+        // No shadowed duplicate should exist inside physical `node_modules/demo/index.js`.
+        assert!(
+            tokio_fs_ext::metadata(ws_link.join("index.js"))
+                .await
+                .is_err()
+        );
+
+        // copy() through workspace alias also routes coherently.
+        project.write("src.txt", b"copied-into-ws").await.unwrap();
+        project
+            .copy("src.txt", "node_modules/demo/index.js")
+            .await
+            .unwrap();
+        assert_eq!(
+            &project.read("packages/demo/index.js").await.unwrap()[..],
+            b"copied-into-ws"
+        );
+        assert_eq!(
+            &project.read("node_modules/demo/index.js").await.unwrap()[..],
+            b"copied-into-ws"
+        );
+
+        // 2. Overwriting existing entries inside immutable `.pack` or shared legacy store is rejected.
+        let pack_err = project
+            .write("node_modules/ro/index.js", b"hijack")
+            .await
+            .unwrap_err();
+        assert_eq!(pack_err.kind(), ErrorKind::PermissionDenied);
+        assert_eq!(
+            &project.read("node_modules/ro/index.js").await.unwrap()[..],
+            b"PACK_RO"
+        );
+
+        let legacy_err = project
+            .write("node_modules/legacy/index.js", b"hijack")
+            .await
+            .unwrap_err();
+        assert_eq!(legacy_err.kind(), ErrorKind::PermissionDenied);
+        assert_eq!(
+            tokio_fs_ext::read(legacy_dir.join("index.js"))
+                .await
+                .unwrap(),
+            b"LEGACY_RO"
+        );
+
+        // 3. Removal entry-kind validation: remove_dir* rejects regular files; remove_file rejects dirs.
+        project.write("a.txt", b"a").await.unwrap();
+        project.write("b.txt", b"b").await.unwrap();
+        project.create_dir("dir").await.unwrap();
+        project.write("dir/keep.txt", b"k").await.unwrap();
+
+        assert_eq!(
+            project.remove_dir("a.txt").await.unwrap_err().kind(),
+            ErrorKind::NotADirectory
+        );
+        assert_eq!(
+            project.remove_dir_all("b.txt").await.unwrap_err().kind(),
+            ErrorKind::NotADirectory
+        );
+        assert_eq!(
+            project.remove_file("dir").await.unwrap_err().kind(),
+            ErrorKind::IsADirectory
+        );
+
+        // Original files and directory contents must remain completely intact.
+        assert_eq!(&project.read("a.txt").await.unwrap()[..], b"a");
+        assert_eq!(&project.read("b.txt").await.unwrap()[..], b"b");
+        assert_eq!(&project.read("dir/keep.txt").await.unwrap()[..], b"k");
+
+        project.set_cwd(&prev_cwd);
+        project.fuse_fs().clear();
+        let _ = tokio_fs_ext::remove_dir_all(base).await;
     }
 }

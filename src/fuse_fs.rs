@@ -103,6 +103,14 @@ pub(crate) enum FuseOutcome<T> {
     NotManaged,
 }
 
+/// Resolution result for [`OpfsProject::write`] when targeting a fuse-managed path.
+pub(crate) enum WriteTarget {
+    /// Write directly to the prepared OPFS path.
+    Direct,
+    /// Route the write to a validated workspace target inside `cwd` and outside `store_root`.
+    Routed(PathBuf),
+}
+
 struct CachedFuseLink {
     link: Arc<FuseLink>,
     is_pack: bool,
@@ -352,6 +360,116 @@ impl FuseFs {
         match self.try_metadata_outcome_prepared(&prepared).await? {
             FuseOutcome::Hit(meta) => Ok(Some(meta)),
             FuseOutcome::DefiniteNotFound | FuseOutcome::NotManaged => Ok(None),
+        }
+    }
+
+    /// Resolve how a write to `prepared` should be routed across `fuse.link` mounts:
+    /// - Direct writes to `fuse.link` itself remain physical.
+    /// - Writes under validated workspace links (`!is_pack`, strictly inside `cwd`
+    ///   and outside `store_root`) route to the underlying workspace target so alias
+    ///   and workspace reads stay coherent.
+    /// - Writes attempting to overwrite existing entries inside immutable `.pack`
+    ///   archives or shared legacy store directories are rejected (`PermissionDenied`
+    ///   or `IsADirectory`) instead of being silently hidden on subsequent reads.
+    /// - Brand-new extra local files under `.pack` / legacy links remain writable.
+    pub(crate) async fn resolve_write_target(
+        &self,
+        prepared: &Path,
+        cwd: &Path,
+        store_root: &Path,
+    ) -> Result<WriteTarget> {
+        if prepared.file_name().is_some_and(|name| name == "fuse.link") {
+            return Ok(WriteTarget::Direct);
+        }
+        self.resolve_write_target_inner(prepared, cwd, store_root, 0)
+            .await
+    }
+
+    async fn resolve_write_target_inner(
+        &self,
+        prepared: &Path,
+        cwd: &Path,
+        store_root: &Path,
+        depth: usize,
+    ) -> Result<WriteTarget> {
+        let Some(resolved) = self.resolve(prepared).await? else {
+            return Ok(WriteTarget::Direct);
+        };
+
+        let Some(rel_key) = normalize_rel_path(&resolved.relative) else {
+            return Ok(WriteTarget::Direct);
+        };
+        if rel_key.is_empty() {
+            return Err(Error::new(
+                ErrorKind::IsADirectory,
+                format!("is a directory: {}", prepared.display()),
+            ));
+        }
+
+        if resolved.entry.is_pack {
+            let pack_path = &resolved.entry.link.target_dir;
+            let index = self.pack_cache.get_or_load_index(pack_path).await?;
+            if index.has_dir(&rel_key) {
+                return Err(Error::new(
+                    ErrorKind::IsADirectory,
+                    format!("is a directory: {}", prepared.display()),
+                ));
+            }
+            if index.find_file(&rel_key).is_some() {
+                return Err(Error::new(
+                    ErrorKind::PermissionDenied,
+                    format!(
+                        "cannot overwrite immutable pack file: {}",
+                        prepared.display()
+                    ),
+                ));
+            }
+            return Ok(WriteTarget::Direct);
+        }
+
+        if depth >= MAX_FUSE_LINK_DEPTH {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                format!("fuse.link recursion limit exceeded: {}", prepared.display()),
+            ));
+        }
+
+        let target_dir = crate::path_util::lexical_normalize(&resolved.entry.link.target_dir);
+        let hop_target = target_dir.join(&rel_key);
+        let is_workspace_target =
+            target_dir.starts_with(cwd) && target_dir != cwd && !target_dir.starts_with(store_root);
+
+        if is_workspace_target {
+            return match Box::pin(self.resolve_write_target_inner(
+                &hop_target,
+                cwd,
+                store_root,
+                depth + 1,
+            ))
+            .await?
+            {
+                WriteTarget::Direct => Ok(WriteTarget::Routed(hop_target)),
+                WriteTarget::Routed(deeper) => Ok(WriteTarget::Routed(deeper)),
+            };
+        }
+
+        // Non-workspace directory link (e.g. shared legacy store directory):
+        // protect existing entries from silent shadowing or cross-project mutation,
+        // while still allowing brand-new local extra files.
+        match tokio_fs_ext::metadata(&hop_target).await {
+            Ok(meta) if meta.is_dir() => Err(Error::new(
+                ErrorKind::IsADirectory,
+                format!("is a directory: {}", prepared.display()),
+            )),
+            Ok(_) => Err(Error::new(
+                ErrorKind::PermissionDenied,
+                format!(
+                    "cannot overwrite read-only linked package file: {}",
+                    prepared.display()
+                ),
+            )),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(WriteTarget::Direct),
+            Err(e) => Err(e),
         }
     }
 
