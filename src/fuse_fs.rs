@@ -133,11 +133,9 @@ pub(crate) enum FuseOutcome<T> {
     NotManaged,
 }
 
-/// Resolution result for [`OpfsProject::write`] when targeting a fuse-managed path.
-pub(crate) enum WriteTarget {
-    /// Write directly to the prepared OPFS path.
+/// Physical destination for a project mutation.
+pub(crate) enum MutationTarget {
     Direct,
-    /// Route the write to a validated workspace target inside `cwd` and outside `store_root`.
     Routed(PathBuf),
 }
 
@@ -415,43 +413,53 @@ impl FuseFs {
         }
     }
 
-    /// Resolve how a write to `prepared` should be routed across `fuse.link` mounts:
-    /// - Direct writes to `fuse.link` itself remain physical.
-    /// - Writes under validated workspace links (`!is_pack`, strictly inside `cwd`
-    ///   and outside `store_root`) route to the underlying workspace target so alias
-    ///   and workspace reads stay coherent.
-    /// - Writes attempting to overwrite existing entries inside immutable `.pack`
-    ///   archives or shared legacy store directories are rejected (`PermissionDenied`
-    ///   or `IsADirectory`) instead of being silently hidden on subsequent reads.
-    /// - Brand-new extra local files under `.pack` / legacy links remain writable.
-    pub(crate) async fn resolve_write_target(
+    /// Route descendants of workspace links through the same path for writes,
+    /// directory creation and removal. Pack and legacy store entries stay read-only.
+    pub(crate) async fn resolve_mutation_target(
         &self,
         prepared: &Path,
         cwd: &Path,
         store_root: &Path,
-    ) -> Result<WriteTarget> {
+        kind: MutationKind,
+    ) -> Result<MutationTarget> {
         if prepared.file_name().is_some_and(|name| name == "fuse.link") {
-            return Ok(WriteTarget::Direct);
+            return Ok(MutationTarget::Direct);
         }
-        self.resolve_write_target_inner(prepared, cwd, store_root, 0)
-            .await
+        let target = self
+            .resolve_mutation_target_inner(prepared, cwd, store_root, kind, 0)
+            .await?;
+        // A pre-existing local extra can still be visible through a workspace
+        // alias when there is no corresponding file at the workspace target.
+        if kind == MutationKind::Remove
+            && let MutationTarget::Routed(path) = &target
+            && matches!(tokio_fs_ext::metadata(path).await, Err(e) if e.kind() == ErrorKind::NotFound)
+        {
+            return Ok(MutationTarget::Direct);
+        }
+        Ok(target)
     }
 
-    async fn resolve_write_target_inner(
+    async fn resolve_mutation_target_inner(
         &self,
         prepared: &Path,
         cwd: &Path,
         store_root: &Path,
+        kind: MutationKind,
         depth: usize,
-    ) -> Result<WriteTarget> {
+    ) -> Result<MutationTarget> {
         let Some(resolved) = self.resolve(prepared).await? else {
-            return Ok(WriteTarget::Direct);
+            return Ok(MutationTarget::Direct);
         };
 
         let Some(rel_key) = normalize_rel_path(&resolved.relative) else {
-            return Ok(WriteTarget::Direct);
+            return Ok(MutationTarget::Direct);
         };
+        // Creating or removing a mount acts on the mount point itself.
+        // Never follow a recursive removal into the workspace root.
         if rel_key.is_empty() {
+            if kind != MutationKind::Write {
+                return Ok(MutationTarget::Direct);
+            }
             return Err(Error::new(
                 ErrorKind::IsADirectory,
                 format!("is a directory: {}", prepared.display()),
@@ -459,6 +467,10 @@ impl FuseFs {
         }
 
         if resolved.entry.is_pack {
+            // Directory operations and removals affect only the physical overlay.
+            if kind != MutationKind::Write {
+                return Ok(MutationTarget::Direct);
+            }
             let pack_path = &resolved.entry.link.target_dir;
             let index = self.pack_cache.get_or_load_index(pack_path).await?;
             if index.has_dir(&rel_key) {
@@ -476,7 +488,7 @@ impl FuseFs {
                     ),
                 ));
             }
-            return Ok(WriteTarget::Direct);
+            return Ok(MutationTarget::Direct);
         }
 
         if depth >= MAX_FUSE_LINK_DEPTH {
@@ -492,17 +504,22 @@ impl FuseFs {
             target_dir.starts_with(cwd) && target_dir != cwd && !target_dir.starts_with(store_root);
 
         if is_workspace_target {
-            return match Box::pin(self.resolve_write_target_inner(
+            return match Box::pin(self.resolve_mutation_target_inner(
                 &hop_target,
                 cwd,
                 store_root,
+                kind,
                 depth + 1,
             ))
             .await?
             {
-                WriteTarget::Direct => Ok(WriteTarget::Routed(hop_target)),
-                WriteTarget::Routed(deeper) => Ok(WriteTarget::Routed(deeper)),
+                MutationTarget::Direct => Ok(MutationTarget::Routed(hop_target)),
+                MutationTarget::Routed(deeper) => Ok(MutationTarget::Routed(deeper)),
             };
+        }
+
+        if kind != MutationKind::Write {
+            return Ok(MutationTarget::Direct);
         }
 
         // Non-workspace directory link (e.g. shared legacy store directory):
@@ -520,7 +537,7 @@ impl FuseFs {
                     prepared.display()
                 ),
             )),
-            Err(e) if e.kind() == ErrorKind::NotFound => Ok(WriteTarget::Direct),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(MutationTarget::Direct),
             Err(e) => Err(e),
         }
     }

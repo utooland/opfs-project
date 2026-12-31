@@ -8,10 +8,10 @@ use tokio_fs_ext::DirEntry;
 
 use crate::config::Config;
 use crate::error::OpfsError;
-use crate::fuse_fs::{FuseFs, FuseOutcome, MutationKind, WriteTarget};
+use crate::fuse_fs::{FuseFs, FuseOutcome, MutationKind, MutationTarget};
 use crate::package_lock::PackageLock;
 use crate::package_manager::{self, InstallContext, InstallOptions};
-use crate::path_util::absolutize;
+use crate::path_util::{absolutize, lexical_normalize};
 use crate::store::Store;
 
 /// The main API entry point for opfs-project.
@@ -93,21 +93,49 @@ impl OpfsProject {
         absolutize(path, &self.cwd())
     }
 
-    // ── cache invalidation ───────────────────────────────────────────
-
-    fn invalidate_prepared(&self, prepared: &Path, kind: MutationKind) {
-        let store_root = self.prepare_path(self.store.root());
-        self.fuse_fs.invalidate_path(prepared, &store_root, kind);
-    }
-
-    /// Notify `OpfsProject` that an external mutation occurred at `path`
-    /// so fuse-link, negative, pack, and handle caches stay coherent.
+    /// Notify the project about an external change to a physical path.
     pub fn invalidate_path(&self, path: impl AsRef<Path>, kind: MutationKind) {
-        let prepared = self.prepare_path(path.as_ref());
-        self.invalidate_prepared(&prepared, kind);
+        let cwd = self.cwd();
+        let prepared = absolutize(path.as_ref(), &cwd);
+        let store_root = absolutize(self.store.root(), &cwd);
+        self.fuse_fs.invalidate_path(&prepared, &store_root, kind);
     }
 
     // ── fuse-aware mutations ─────────────────────────────────────────
+
+    async fn mutate(
+        &self,
+        path: &Path,
+        kind: MutationKind,
+        apply: impl AsyncFnOnce(&Path) -> Result<()>,
+    ) -> Result<()> {
+        let cwd = lexical_normalize(&self.cwd());
+        let prepared = absolutize(path, &cwd);
+        self.mutate_prepared(&prepared, &cwd, kind, apply).await
+    }
+
+    async fn mutate_prepared(
+        &self,
+        prepared: &Path,
+        cwd: &Path,
+        kind: MutationKind,
+        apply: impl AsyncFnOnce(&Path) -> Result<()>,
+    ) -> Result<()> {
+        let store_root = absolutize(self.store.root(), cwd);
+        let target = self
+            .fuse_fs
+            .resolve_mutation_target(prepared, cwd, &store_root, kind)
+            .await?;
+        match target {
+            MutationTarget::Direct => apply(prepared).await?,
+            MutationTarget::Routed(path) => {
+                apply(&path).await?;
+                self.fuse_fs.invalidate_path(&path, &store_root, kind);
+            }
+        }
+        self.fuse_fs.invalidate_path(prepared, &store_root, kind);
+        Ok(())
+    }
 
     /// Write file content and invalidate affected caches.
     ///
@@ -116,119 +144,98 @@ impl OpfsProject {
     /// entries inside immutable `.pack` archives or shared legacy store directories
     /// are rejected with `PermissionDenied` (or `IsADirectory`).
     pub async fn write(&self, path: impl AsRef<Path>, content: impl AsRef<[u8]>) -> Result<()> {
-        let prepared = self.prepare_path(path.as_ref());
-        let cwd = crate::path_util::lexical_normalize(&self.cwd());
-        let store_root = self.prepare_path(self.store.root());
-        match self
-            .fuse_fs
-            .resolve_write_target(&prepared, &cwd, &store_root)
-            .await?
-        {
-            WriteTarget::Direct => {
-                tokio_fs_ext::write(&prepared, content).await?;
-                self.invalidate_prepared(&prepared, MutationKind::Write);
-            }
-            WriteTarget::Routed(target_path) => {
-                tokio_fs_ext::write(&target_path, content).await?;
-                self.invalidate_prepared(&target_path, MutationKind::Write);
-                self.invalidate_prepared(&prepared, MutationKind::Write);
-            }
-        }
-        Ok(())
+        self.mutate(path.as_ref(), MutationKind::Write, async |path| {
+            tokio_fs_ext::write(path, content).await
+        })
+        .await
     }
 
     /// Create a directory and invalidate affected caches.
     pub async fn create_dir(&self, path: impl AsRef<Path>) -> Result<()> {
-        let prepared = self.prepare_path(path.as_ref());
-        tokio_fs_ext::create_dir(&prepared).await?;
-        self.invalidate_prepared(&prepared, MutationKind::Create);
-        Ok(())
+        self.mutate(path.as_ref(), MutationKind::Create, async |path| {
+            tokio_fs_ext::create_dir(path).await
+        })
+        .await
     }
 
     /// Recursively create directories and invalidate affected caches.
     pub async fn create_dir_all(&self, path: impl AsRef<Path>) -> Result<()> {
-        let prepared = self.prepare_path(path.as_ref());
-        tokio_fs_ext::create_dir_all(&prepared).await?;
-        self.invalidate_prepared(&prepared, MutationKind::Create);
-        Ok(())
+        self.mutate(path.as_ref(), MutationKind::Create, async |path| {
+            tokio_fs_ext::create_dir_all(path).await
+        })
+        .await
     }
 
-    /// Copy a file, reading the source transparently through fuse links / `.pack`
-    /// archives and invalidating caches for the destination.
+    /// Copy a file through fuse links using a single working directory snapshot.
     pub async fn copy(&self, from: impl AsRef<Path>, to: impl AsRef<Path>) -> Result<u64> {
-        let bytes = self.read(from).await?;
-        self.write(to, &bytes).await?;
+        let cwd = lexical_normalize(&self.cwd());
+        let from = absolutize(from.as_ref(), &cwd);
+        let to = absolutize(to.as_ref(), &cwd);
+        let bytes = self.read_prepared(&from).await?;
+        self.mutate_prepared(&to, &cwd, MutationKind::Write, async |path| {
+            tokio_fs_ext::write(path, &bytes).await
+        })
+        .await?;
         Ok(bytes.len() as u64)
     }
 
-    /// Remove a file and invalidate affected caches.
-    ///
-    /// Rejects directories with `ErrorKind::IsADirectory` instead of removing them.
+    /// Remove a file, rejecting directories with `ErrorKind::IsADirectory`.
     pub async fn remove_file(&self, path: impl AsRef<Path>) -> Result<()> {
-        let prepared = self.prepare_path(path.as_ref());
-        if let Ok(meta) = tokio_fs_ext::metadata(&prepared).await
-            && meta.is_dir()
-        {
-            return Err(Error::new(
-                ErrorKind::IsADirectory,
-                format!("is a directory: {}", prepared.display()),
-            ));
-        }
-        tokio_fs_ext::remove_file(&prepared).await?;
-        self.invalidate_prepared(&prepared, MutationKind::Remove);
-        Ok(())
+        self.mutate(path.as_ref(), MutationKind::Remove, async |path| {
+            if tokio_fs_ext::metadata(path).await?.is_dir() {
+                return Err(Error::new(
+                    ErrorKind::IsADirectory,
+                    format!("is a directory: {}", path.display()),
+                ));
+            }
+            tokio_fs_ext::remove_file(path).await
+        })
+        .await
     }
 
-    /// Remove an empty directory and invalidate affected caches.
-    ///
-    /// Rejects non-directories with `ErrorKind::NotADirectory` instead of removing files.
+    /// Remove an empty directory, rejecting files with `ErrorKind::NotADirectory`.
     pub async fn remove_dir(&self, path: impl AsRef<Path>) -> Result<()> {
-        let prepared = self.prepare_path(path.as_ref());
-        if let Ok(meta) = tokio_fs_ext::metadata(&prepared).await
-            && !meta.is_dir()
-        {
-            return Err(Error::new(
-                ErrorKind::NotADirectory,
-                format!("not a directory: {}", prepared.display()),
-            ));
-        }
-        tokio_fs_ext::remove_dir(&prepared).await?;
-        self.invalidate_prepared(&prepared, MutationKind::Remove);
-        Ok(())
+        self.remove_directory(path.as_ref(), false).await
     }
 
-    /// Recursively remove a directory tree and invalidate affected caches.
-    ///
-    /// Rejects non-directories with `ErrorKind::NotADirectory` instead of removing files.
+    /// Recursively remove a directory tree. Removing a workspace mount leaves its source intact.
     pub async fn remove_dir_all(&self, path: impl AsRef<Path>) -> Result<()> {
-        let prepared = self.prepare_path(path.as_ref());
-        if let Ok(meta) = tokio_fs_ext::metadata(&prepared).await
-            && !meta.is_dir()
-        {
-            return Err(Error::new(
-                ErrorKind::NotADirectory,
-                format!("not a directory: {}", prepared.display()),
-            ));
-        }
-        tokio_fs_ext::remove_dir_all(&prepared).await?;
-        self.invalidate_prepared(&prepared, MutationKind::Remove);
-        Ok(())
+        self.remove_directory(path.as_ref(), true).await
+    }
+
+    async fn remove_directory(&self, path: &Path, recursive: bool) -> Result<()> {
+        self.mutate(path, MutationKind::Remove, async |path| {
+            if !tokio_fs_ext::metadata(path).await?.is_dir() {
+                return Err(Error::new(
+                    ErrorKind::NotADirectory,
+                    format!("not a directory: {}", path.display()),
+                ));
+            }
+            if recursive {
+                tokio_fs_ext::remove_dir_all(path).await
+            } else {
+                tokio_fs_ext::remove_dir(path).await
+            }
+        })
+        .await
     }
 
     // ── fuse-aware reads ─────────────────────────────────────────────
 
     /// Read file content, transparently resolving fuse links.
     pub async fn read(&self, path: impl AsRef<Path>) -> Result<Bytes> {
-        let prepared = self.prepare_path(path.as_ref());
+        self.read_prepared(&self.prepare_path(path.as_ref())).await
+    }
 
-        match self.fuse_fs.try_read_outcome_prepared(&prepared).await? {
+    async fn read_prepared(&self, prepared: &Path) -> Result<Bytes> {
+        match self.fuse_fs.try_read_outcome_prepared(prepared).await? {
             FuseOutcome::Hit(content) => Ok(content),
             FuseOutcome::DefiniteNotFound => Err(Error::new(
                 ErrorKind::NotFound,
                 format!("file not found: {}", prepared.display()),
             )),
             FuseOutcome::NotManaged => {
-                let raw = tokio_fs_ext::read(&prepared).await?;
+                let raw = tokio_fs_ext::read(prepared).await?;
                 Ok(Bytes::from(raw))
             }
         }
@@ -473,6 +480,53 @@ mod tests {
     }
 
     #[wasm_bindgen_test]
+    async fn test_copy_uses_initial_cwd_for_destination_and_alias_routing() {
+        let project = OpfsProject::default();
+        let prev = project.cwd();
+        let root = Path::new("/test_copy_cwd");
+        let _ = project.remove_dir_all(root).await;
+        let other = root.join("other");
+        let source = root.join("packages/demo");
+        let alias = root.join("node_modules/demo");
+        project.create_dir_all(&other).await.unwrap();
+        project.create_dir_all(&source).await.unwrap();
+        project
+            .fuse_fs()
+            .create_fuse_link(&source, &alias)
+            .await
+            .unwrap();
+        project.write(root.join("src"), b"copied").await.unwrap();
+        for dst in ["dest", "node_modules/demo/index.js"] {
+            project.set_cwd(root);
+            let unrelated = other.join(dst);
+            project
+                .create_dir_all(unrelated.parent().unwrap())
+                .await
+                .unwrap();
+            project.write(&unrelated, b"keep").await.unwrap();
+            let mut copy = Box::pin(project.copy("src", dst));
+            assert!(futures::poll!(&mut copy).is_pending());
+            project.set_cwd(&other);
+            assert_eq!(copy.await.unwrap(), 6);
+            assert_eq!(project.read(unrelated).await.unwrap().as_ref(), b"keep");
+            assert_eq!(
+                project.read(root.join(dst)).await.unwrap().as_ref(),
+                b"copied"
+            );
+        }
+        assert_eq!(
+            project
+                .read(source.join("index.js"))
+                .await
+                .unwrap()
+                .as_ref(),
+            b"copied"
+        );
+        project.set_cwd(prev);
+        project.remove_dir_all(root).await.unwrap();
+    }
+
+    #[wasm_bindgen_test]
     async fn test_workspace_alias_write_routing_readonly_guards_and_remove_entry_kinds() {
         let base = Path::new("/test_ws_alias_write_and_remove_kinds");
         let _ = tokio_fs_ext::remove_dir_all(base).await;
@@ -618,6 +672,44 @@ mod tests {
         assert_eq!(&project.read("a.txt").await.unwrap()[..], b"a");
         assert_eq!(&project.read("b.txt").await.unwrap()[..], b"b");
         assert_eq!(&project.read("dir/keep.txt").await.unwrap()[..], b"k");
+
+        // All descendant mutations reach the same workspace path. The mount
+        // point and its fuse.link still belong to the physical projection.
+        let sub = ws_link.join("src");
+        project.create_dir(&sub).await.unwrap();
+        project.create_dir_all(sub.join("lib/deep")).await.unwrap();
+        let file = sub.join("lib/deep/new.js");
+        project.write(&file, b"new").await.unwrap();
+        assert_eq!(
+            project
+                .read(ws_dir.join("src/lib/deep/new.js"))
+                .await
+                .unwrap()
+                .as_ref(),
+            b"new"
+        );
+        assert!(tokio_fs_ext::metadata(&sub).await.is_err());
+        project.remove_file(&file).await.unwrap();
+        assert!(project.read(&file).await.is_err());
+        project.remove_dir(sub.join("lib/deep")).await.unwrap();
+        project.remove_dir_all(&sub).await.unwrap();
+        assert!(tokio_fs_ext::metadata(ws_dir.join("src")).await.is_err());
+        let note = ws_link.join("local-note.txt");
+        tokio_fs_ext::write(&note, b"local").await.unwrap();
+        project.invalidate_path(&note, MutationKind::Create);
+        assert_eq!(project.read(&note).await.unwrap().as_ref(), b"local");
+        project.remove_file(&note).await.unwrap();
+        assert!(project.read(&note).await.is_err());
+        project.remove_dir_all(&ws_link).await.unwrap();
+        assert_eq!(
+            project
+                .read(ws_dir.join("index.js"))
+                .await
+                .unwrap()
+                .as_ref(),
+            b"copied-into-ws"
+        );
+        assert!(project.read(ws_link.join("index.js")).await.is_err());
 
         project.set_cwd(&prev_cwd);
         project.fuse_fs().clear();
