@@ -1,0 +1,53 @@
+src/pack/cache.rs
+  s_d216d76f69c217::t_44816502e20117 15,32,92,94,161-164
+src/project.rs
+  s_d216d76f69c217::t_44816502e20117 399-404
+src/fuse_fs.rs
+  s_d216d76f69c217::t_44816502e20117 19,168,1019,1021,1089-1092,1508-1518,1524-1547
+  s_d216d76f69c217::t_d8e2f39c8b0f93 1519-1523
+  s_d216d76f69c217::t_7860fb6483e661 1548-1549
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.3",
+  "base_commit_sha": "a9384642c7cf05fa4a0fbaa836a9d07a99c6fc80",
+  "prompts": {},
+  "sessions": {
+    "s_d216d76f69c217": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2ca23-b3d2-78f3-b238-8701ac619579",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "zoomdong <32598811+fireairforce@users.noreply.github.com>"
+    }
+  },
+  "trace_turns": {
+    "t_12e53259fd3ab0": 6,
+    "t_15b382c58248b8": 5,
+    "t_193c48272702c2": 6,
+    "t_25ff58173ae291": 1,
+    "t_429f586d0c75b6": 6,
+    "t_4351804a4df20b": 1,
+    "t_44816502e20117": 7,
+    "t_4db979f2a191bf": 6,
+    "t_51ec3d497f38a8": 5,
+    "t_5428237693ca2e": 5,
+    "t_58c28427888feb": 6,
+    "t_6d2285b8d92cbd": 3,
+    "t_7983779f3c5f37": 5,
+    "t_8272e63ff42715": 6,
+    "t_9273eeb49f77d9": 1,
+    "t_94b1a6884c943c": 5,
+    "t_aeb96b006acc15": 5,
+    "t_b509017312911a": 5,
+    "t_c31978f1f52d10": 1,
+    "t_cd900517166b92": 6,
+    "t_d55bbb8a2ee3bc": 6,
+    "t_d56ba9818fb141": 3,
+    "t_d8e2f39c8b0f93": 7,
+    "t_dda5e2cf4a7e5b": 5,
+    "t_f22ec0cfda2ccb": 5,
+    "t_f7ec8dacabced0": 6
+  }
+}
