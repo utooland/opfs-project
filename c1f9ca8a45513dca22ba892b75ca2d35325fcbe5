@@ -1,0 +1,32 @@
+src/fuse_fs.rs
+  s_f13743a9080945::t_20db75396ca9bc 3-5,82-85,90-99,101,104-117,1218-1229
+  s_f13743a9080945::t_8f71d3829a57d9 1217
+src/pack/writer.rs
+  s_f13743a9080945::t_54b489eca52463 440,442
+  s_f13743a9080945::t_5a2a7482479072 439,445-448
+src/package_manager.rs
+  s_f13743a9080945::t_1d7ff7327511ba 2038
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.3",
+  "base_commit_sha": "c1f9ca8a45513dca22ba892b75ca2d35325fcbe5",
+  "prompts": {},
+  "sessions": {
+    "s_f13743a9080945": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "27b33001-d96c-48b9-b6dc-6984cedfc646",
+        "model": "gemini-4-neon-high"
+      },
+      "human_author": "bshy522 <bshy522@gmail.com>"
+    }
+  },
+  "trace_turns": {
+    "t_1d7ff7327511ba": 5,
+    "t_20db75396ca9bc": 5,
+    "t_54b489eca52463": 5,
+    "t_5a2a7482479072": 5,
+    "t_8f71d3829a57d9": 5
+  }
+}
