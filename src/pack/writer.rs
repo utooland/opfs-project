@@ -17,7 +17,7 @@ use web_sys::{
     FileSystemReadWriteOptions, FileSystemSyncAccessHandle,
 };
 
-use crate::pack::cache::has_valid_pack;
+use crate::pack::cache::{PackStamp, has_valid_pack};
 #[cfg(test)]
 use crate::pack::format::parse_trailer;
 use crate::pack::format::{
@@ -342,12 +342,26 @@ async fn cleanup_stale_orphan_tmps(parent: &Path, final_name: &str) {
     }
 }
 
+/// Only large packs can benefit from a receipt. Reuse the writer's handle
+/// instead of resolving every just-published file through OPFS a second time.
+async fn written_stamp(handle: &FileSystemFileHandle, size: u64) -> Option<PackStamp> {
+    if size <= PACK_TAIL_READ_BYTES {
+        return None;
+    }
+    let file = JsFuture::from(handle.get_file())
+        .await
+        .ok()?
+        .dyn_into::<File>()
+        .ok()?;
+    (file.size() as u64 == size).then(|| PackStamp::from_file(&file))
+}
+
 /// Stream a `.tgz` byte buffer into a `.pack` archive.
 pub(crate) async fn stream_tgz_to_pack(
     tgz_bytes: &[u8],
     pack_path: &Path,
     fingerprint: &str,
-) -> Result<(), PackWriteError> {
+) -> Result<Option<PackStamp>, PackWriteError> {
     let parent = pack_path
         .parent()
         .ok_or_else(|| PackWriteError::Io(Error::new(ErrorKind::InvalidInput, "no parent dir")))?;
@@ -379,15 +393,18 @@ pub(crate) async fn stream_tgz_to_pack(
     let write_res = stream_entries_into_handle(tgz_bytes, fingerprint, &guard, staging_cap);
     guard.close();
 
-    if let Err(err) = write_res {
-        remove_file_quiet(&tmp_path).await;
-        return Err(err);
-    }
+    let size = match write_res {
+        Ok(size) => size,
+        Err(err) => {
+            remove_file_quiet(&tmp_path).await;
+            return Err(err);
+        }
+    };
 
     if has_valid_pack(pack_path, fingerprint).await {
         remove_file_quiet(&tmp_path).await;
         cleanup_stale_orphan_tmps(parent, final_name).await;
-        return Ok(());
+        return Ok(None);
     }
 
     match try_atomic_move(&tmp_handle, final_name).await {
@@ -395,8 +412,11 @@ pub(crate) async fn stream_tgz_to_pack(
             remove_thread_local_file_cache(&tmp_path);
             remove_thread_local_file_cache(pack_path);
             bump_opfs_handle_epoch();
-            cleanup_stale_orphan_tmps(parent, final_name).await;
-            Ok(())
+            let (stamp, ()) = futures::join!(
+                written_stamp(&tmp_handle, size),
+                cleanup_stale_orphan_tmps(parent, final_name)
+            );
+            Ok(stamp)
         }
         Err(MoveError::Unsupported) => {
             MOVE_SUPPORT.store(MOVE_UNSUPPORTED, Ordering::Release);
@@ -407,7 +427,7 @@ pub(crate) async fn stream_tgz_to_pack(
             remove_file_quiet(&tmp_path).await;
             if has_valid_pack(pack_path, fingerprint).await {
                 cleanup_stale_orphan_tmps(parent, final_name).await;
-                return Ok(());
+                return Ok(None);
             }
             write_pack_in_place(tgz_bytes, pack_path, fingerprint, staging_cap).await
         }
@@ -425,46 +445,36 @@ pub(crate) async fn write_pack_in_place(
     pack_path: &Path,
     fingerprint: &str,
     staging_cap: usize,
-) -> Result<(), PackWriteError> {
+) -> Result<Option<PackStamp>, PackWriteError> {
     let file_handle = open_file_handle(pack_path, true, false)
         .await
         .map_err(PackWriteError::Io)?;
-    let mut sync_handle = None;
-
-    for attempt in 0..=LOCK_RETRY_DELAYS_MS.len() {
+    let mut delays = LOCK_RETRY_DELAYS_MS.iter().copied();
+    let handle = loop {
         match JsFuture::from(file_handle.create_sync_access_handle()).await {
-            Ok(h) => {
-                sync_handle = Some(h.unchecked_into::<FileSystemSyncAccessHandle>());
-                break;
-            }
+            Ok(h) => break h.unchecked_into::<FileSystemSyncAccessHandle>(),
             Err(js_err) => {
                 let err = opfs_err(js_err);
-                if err.kind() == ErrorKind::WouldBlock && attempt < LOCK_RETRY_DELAYS_MS.len() {
-                    wasmtimer::tokio::sleep(Duration::from_millis(LOCK_RETRY_DELAYS_MS[attempt]))
-                        .await;
+                if err.kind() == ErrorKind::WouldBlock
+                    && let Some(delay_ms) = delays.next()
+                {
+                    wasmtimer::tokio::sleep(Duration::from_millis(delay_ms)).await;
                     remove_thread_local_file_cache(pack_path);
                     if has_valid_pack(pack_path, fingerprint).await {
-                        return Ok(());
+                        return Ok(None);
                     }
                     continue;
                 }
                 return Err(PackWriteError::Io(err));
             }
         }
-    }
-
-    let Some(handle) = sync_handle else {
-        return Err(PackWriteError::Io(Error::new(
-            ErrorKind::WouldBlock,
-            "failed to acquire exclusive handle for pack file",
-        )));
     };
 
     let mut guard = SyncHandleGuard::new(handle);
     if verify_pack_via_sync_handle(guard.get(), fingerprint) {
         guard.close();
         remove_thread_local_file_cache(pack_path);
-        return Ok(());
+        return Ok(None);
     }
 
     guard
@@ -483,13 +493,15 @@ pub(crate) async fn write_pack_in_place(
     remove_thread_local_file_cache(pack_path);
     bump_opfs_handle_epoch();
 
-    if let Err(err) = res {
-        if !has_valid_pack(pack_path, fingerprint).await {
-            remove_file_quiet(pack_path).await;
+    match res {
+        Ok(size) => Ok(written_stamp(&file_handle, size).await),
+        Err(err) => {
+            if !has_valid_pack(pack_path, fingerprint).await {
+                remove_file_quiet(pack_path).await;
+            }
+            Err(err)
         }
-        return Err(err);
     }
-    Ok(())
 }
 
 fn verify_pack_via_sync_handle(handle: &FileSystemSyncAccessHandle, expected_fp: &str) -> bool {
@@ -604,7 +616,7 @@ fn stream_entries_into_handle(
     fingerprint: &str,
     guard: &SyncHandleGuard,
     staging_cap: usize,
-) -> Result<(), PackWriteError> {
+) -> Result<u64, PackWriteError> {
     let gz = MultiGzDecoder::new(tgz_bytes);
     let mut archive = Archive::new(gz);
     let mut writer = PackWriter::new(guard, staging_cap);
@@ -712,7 +724,7 @@ fn stream_entries_into_handle(
         .map_err(opfs_err)
         .map_err(PackWriteError::Io)?;
 
-    Ok(())
+    Ok(writer.total_written())
 }
 
 #[cfg(test)]

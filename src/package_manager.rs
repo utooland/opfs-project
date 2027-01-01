@@ -4,7 +4,7 @@
 //! `ByteBudgetSemaphore` (zero `mem::forget` Arc leak, zero recursive WASM drop
 //! stack overflow) to soft-bound in-flight downloaded `.tgz` + staging memory.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -16,7 +16,7 @@ use tokio::sync::Semaphore;
 use crate::archive;
 use crate::error::OpfsError;
 use crate::fuse_fs::FuseFs;
-use crate::pack::{self, PackWriteError};
+use crate::pack::{self, PackStamp, PackWriteError};
 use crate::package_lock::{LockPackage, PackageLock};
 use crate::path_util::{
     absolutize, is_valid_lockfile_target, lexical_normalize, normalize_workspace_entry_key,
@@ -460,6 +460,19 @@ async fn prune_omitted_targets(
     Ok(())
 }
 
+// Retain only large packs from the last successful install. Never open
+// paths from this file. Losing it or racing another project in the same
+// store simply triggers a full scan the next time we encounter a pack.
+const CHECKS_FILE: &str = ".opfs-pack-checks-v1.json";
+type VerifiedPacks = BTreeMap<PathBuf, PackStamp>;
+
+async fn load_verified(path: &Path) -> VerifiedPacks {
+    let Ok(bytes) = tokio_fs_ext::read(path).await else {
+        return VerifiedPacks::new();
+    };
+    serde_json::from_slice(&bytes).unwrap_or_default()
+}
+
 // ── public entry point ───────────────────────────────────────────────────
 
 /// Install all packages from a lock file into immutable `.pack` archives.
@@ -549,12 +562,19 @@ pub(crate) async fn install(
     let extract_sem = Semaphore::new(max_extracts);
     let byte_budget = ByteBudgetSemaphore::new(ctx.max_in_flight_bytes);
     let nested_parents = &plan.nested_parent_abs;
+    let checks_path = store.root().join(CHECKS_FILE);
+    let previous = if is_cold_store {
+        VerifiedPacks::new()
+    } else {
+        load_verified(&checks_path).await
+    };
 
     let results: Vec<_> = stream::iter(plan.groups.into_values().map(|group| {
         let download_sem = &download_sem;
         let extract_sem = &extract_sem;
         let byte_budget = &byte_budget;
         let cwd = &cwd;
+        let previous = &previous;
         async move {
             install_package_group_to_pack(
                 store,
@@ -566,6 +586,7 @@ pub(crate) async fn install(
                 is_cold_node_modules,
                 is_cold_store,
                 nested_parents,
+                previous,
                 group,
             )
             .await
@@ -575,34 +596,31 @@ pub(crate) async fn install(
     .collect()
     .await;
 
-    let mut first_error: Option<OpfsError> = None;
+    let mut verified = VerifiedPacks::new();
+    let now = js_sys::Date::now() as u64;
     for result in results {
-        if let Err(e) = result
-            && first_error.is_none()
+        if let Some((path, stamp)) = result?
+            && stamp.reusable_at(now)
         {
-            first_error = Some(e);
+            verified.insert(path, stamp);
         }
     }
-
-    if let Some(e) = first_error {
-        return Err(e);
+    if verified != previous
+        && let Ok(bytes) = serde_json::to_vec(&verified)
+    {
+        let _ = tokio_fs_ext::write(checks_path, bytes).await;
     }
 
     Ok(())
 }
 
-async fn resolve_existing_pack_ref(ref_path: &Path, expected_fp: &str) -> Option<PathBuf> {
+async fn resolve_existing_pack_ref(ref_path: &Path) -> Option<PathBuf> {
     let content = tokio_fs_ext::read_to_string(ref_path).await.ok()?;
     let line = content.lines().next()?.trim();
     if line.is_empty() {
         return None;
     }
-    let candidate = PathBuf::from(line);
-    if pack::has_valid_pack(&candidate, expected_fp).await {
-        Some(candidate)
-    } else {
-        None
-    }
+    Some(PathBuf::from(line))
 }
 
 /// Classify whether a download error is transient and worth retrying.
@@ -635,7 +653,7 @@ async fn try_migrate_legacy_tgz(
     expected_fp: &str,
     has_hash: bool,
     ref_path: &Path,
-) -> Option<PathBuf> {
+) -> Option<(PathBuf, Option<PackStamp>)> {
     let legacy_tgz = store.tgz_path(&group.name, &group.tgz_url);
     let bytes = tokio_fs_ext::read(&legacy_tgz).await.ok()?;
     if bytes.is_empty() {
@@ -683,7 +701,7 @@ async fn try_migrate_legacy_tgz(
     drop(mem_permit);
 
     match write_res {
-        Ok(()) => {
+        Ok(stamp) => {
             if !has_hash {
                 if let Some(parent) = ref_path.parent() {
                     let _ = tokio_fs_ext::create_dir_all(parent).await;
@@ -691,7 +709,7 @@ async fn try_migrate_legacy_tgz(
                 let _ = tokio_fs_ext::write(ref_path, format!("{}\n", pack_path.display())).await;
             }
             cleanup_legacy_store_artifacts(&legacy_tgz).await;
-            Some(pack_path)
+            Some((pack_path, stamp))
         }
         Err(err) => {
             tracing::warn!(
@@ -716,28 +734,39 @@ async fn install_package_group_to_pack(
     is_cold_node_modules: bool,
     is_cold_store: bool,
     nested_parents: &HashSet<PathBuf>,
+    previous: &VerifiedPacks,
     group: PackageGroup,
-) -> std::result::Result<(), OpfsError> {
+) -> Result<Option<(PathBuf, PackStamp)>, OpfsError> {
     let expected_fp =
         archive::integrity_fingerprint(group.integrity.as_deref(), group.shasum.as_deref());
     let has_hash = expected_fp != "none";
     let ref_path = pack::pack_ref_path(store.root(), &group.name, &group.tgz_url);
 
-    let cached_pack = if has_hash {
+    // Skip per-package probes when the store was absent at install start.
+    // The writer still checks for a concurrent winner at publication.
+    let candidate = if is_cold_store {
+        None
+    } else if has_hash {
         let hash = archive::sig_md5(expected_fp.as_bytes());
-        let pack_path =
-            pack::pack_path_for_hash(store.root(), &group.name, &group.tgz_url, &hash[..16]);
-        if pack::has_valid_pack(&pack_path, &expected_fp).await {
-            Some(pack_path)
-        } else {
-            None
-        }
+        Some(pack::pack_path_for_hash(
+            store.root(),
+            &group.name,
+            &group.tgz_url,
+            &hash[..16],
+        ))
     } else {
-        resolve_existing_pack_ref(&ref_path, &expected_fp).await
+        resolve_existing_pack_ref(&ref_path).await
+    };
+    let cached_pack = if let Some(path) = candidate {
+        pack::verify_install_pack(&path, &expected_fp, previous.get(&path))
+            .await
+            .map(|stamp| (path, Some(stamp)))
+    } else {
+        None
     };
 
-    let cached_or_migrated = if let Some(pack_path) = cached_pack {
-        Some(pack_path)
+    let cached_or_migrated = if let Some(pack) = cached_pack {
+        Some(pack)
     } else if !is_cold_store {
         try_migrate_legacy_tgz(
             store,
@@ -753,13 +782,13 @@ async fn install_package_group_to_pack(
         None
     };
 
-    let final_pack_path = if let Some(pack_path) = cached_or_migrated {
-        pack_path
+    let (final_pack_path, stamp) = if let Some(pack) = cached_or_migrated {
+        pack
     } else {
         // Single outer retry loop (eliminates 3x3=9 amplification).
         let max_attempts = store.download_retries().max(1);
         let mut last_err: Option<OpfsError> = None;
-        let mut written_path: Option<PathBuf> = None;
+        let mut written_pack = None;
 
         for attempt in 0..max_attempts {
             if attempt > 0 {
@@ -839,7 +868,7 @@ async fn install_package_group_to_pack(
             drop(mem_permit);
 
             match write_res {
-                Ok(()) => {
+                Ok(stamp) => {
                     fuse.evict_pack(&pack_path);
                     if !has_hash {
                         if let Some(parent) = ref_path.parent() {
@@ -849,7 +878,7 @@ async fn install_package_group_to_pack(
                             tokio_fs_ext::write(&ref_path, format!("{}\n", pack_path.display()))
                                 .await;
                     }
-                    written_path = Some(pack_path);
+                    written_pack = Some((pack_path, stamp));
                     break;
                 }
                 Err(PackWriteError::RejectedArchive(source)) => {
@@ -898,7 +927,7 @@ async fn install_package_group_to_pack(
             }
         }
 
-        match written_path {
+        match written_pack {
             Some(p) => p,
             None => {
                 return Err(last_err.unwrap_or_else(|| {
@@ -919,7 +948,8 @@ async fn install_package_group_to_pack(
         is_cold_node_modules,
         nested_parents,
     )
-    .await
+    .await?;
+    Ok(stamp.map(|s| (final_pack_path, s)))
 }
 
 async fn create_fuse_links(
@@ -1107,6 +1137,66 @@ mod tests {
         assert!(is_retryable_download_error(&OpfsError::Other(
             "empty".into()
         )));
+    }
+
+    #[wasm_bindgen_test]
+    async fn malformed_pack_checks_do_not_block_offline_reuse() {
+        use crate::archive::{PackFile, gzip};
+        use crate::config::Config;
+
+        let base = Path::new("/test_bad_pack_checks");
+        let _ = tokio_fs_ext::remove_dir_all(base).await;
+        let store = Store::new(&Config {
+            store_root: base.join("stores"),
+            download_retries: 1,
+            ..Config::default()
+        });
+        let ctx = InstallContext {
+            cwd: base.join("app"),
+            max_concurrent_downloads: 1,
+            max_concurrent_extracts: 1,
+            max_in_flight_bytes: DEFAULT_MAX_IN_FLIGHT_BYTES,
+        };
+        let url = "http://127.0.0.1:1/pkg/-/pkg-1.0.0.tgz";
+        let lock = PackageLock::from_json(
+            &serde_json::json!({
+                "name": "app", "version": "1.0.0", "lockfileVersion": 3, "requires": true,
+                "packages": { "node_modules/pkg": { "version": "1.0.0", "resolved": url } }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let archive = gzip(&[PackFile::new("package/data", vec![3; 128 * 1024])]).unwrap();
+        let path = store.tgz_path("pkg", url);
+        tokio_fs_ext::create_dir_all(path.parent().unwrap())
+            .await
+            .unwrap();
+        tokio_fs_ext::write(&path, &archive).await.unwrap();
+        install(
+            &store,
+            &FuseFs::new(8),
+            &lock,
+            &InstallOptions::default(),
+            &ctx,
+        )
+        .await
+        .unwrap();
+        assert!(tokio_fs_ext::metadata(&path).await.is_err());
+
+        let checks = store.root().join(CHECKS_FILE);
+        tokio_fs_ext::write(&checks, b"{").await.unwrap();
+        let fuse = FuseFs::new(8);
+        install(&store, &fuse, &lock, &InstallOptions::default(), &ctx)
+            .await
+            .unwrap();
+        let hints = load_verified(&checks).await;
+        assert_eq!(hints.len(), 1);
+        let data = fuse
+            .try_read(&ctx.cwd.join("node_modules/pkg/data"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(data.as_ref(), vec![3; 128 * 1024]);
     }
 
     #[wasm_bindgen_test]
@@ -1813,7 +1903,7 @@ mod tests {
         assert!(
             dir_entries.iter().all(|e| e
                 .path()
-                .starts_with(&cwd.join("node_modules/demo/node_modules/helper"))),
+                .starts_with(cwd.join("node_modules/demo/node_modules/helper"))),
             "recursive readdir must remap paths to caller virtual location"
         );
         assert!(
