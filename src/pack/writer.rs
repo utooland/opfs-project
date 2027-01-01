@@ -369,6 +369,15 @@ pub(crate) async fn stream_tgz_to_pack(
     pack_path: &Path,
     fingerprint: &str,
 ) -> Result<Option<PackStamp>, PackWriteError> {
+    stream_tgz_to_pack_with_store_hint(tgz_bytes, pack_path, fingerprint, false).await
+}
+
+pub(crate) async fn stream_tgz_to_pack_with_store_hint(
+    tgz_bytes: &[u8],
+    pack_path: &Path,
+    fingerprint: &str,
+    store_was_missing: bool,
+) -> Result<Option<PackStamp>, PackWriteError> {
     let parent = pack_path
         .parent()
         .ok_or_else(|| PackWriteError::Io(Error::new(ErrorKind::InvalidInput, "no parent dir")))?;
@@ -419,10 +428,14 @@ pub(crate) async fn stream_tgz_to_pack(
             remove_thread_local_file_cache(&tmp_path);
             remove_thread_local_file_cache(pack_path);
             bump_opfs_handle_epoch();
-            let (stamp, ()) = futures::join!(
-                written_stamp(&tmp_handle, size),
-                cleanup_stale_orphan_tmps(parent, final_name)
-            );
+            // A new store has no leftovers from earlier installs. Still check
+            // for racing writers before publishing and on move contention.
+            let cleanup = async {
+                if !store_was_missing {
+                    cleanup_stale_orphan_tmps(parent, final_name).await;
+                }
+            };
+            let (stamp, ()) = futures::join!(written_stamp(&tmp_handle, size), cleanup);
             Ok(stamp)
         }
         Err(MoveError::Unsupported) => {
@@ -914,6 +927,33 @@ mod tests {
             .unwrap();
         assert!(has_valid_pack(&path, "fp-ip").await);
 
+        let _ = tokio_fs_ext::remove_dir_all(base).await;
+    }
+
+    #[wasm_bindgen_test]
+    async fn test_new_store_avoids_reopening_dirs_but_keeps_concurrent_winner() {
+        let base = Path::new("/test_pack_new_store");
+        let _ = tokio_fs_ext::remove_dir_all(base).await;
+        let path = base.join("stores/a/-/a-1.0.0.pack");
+        let first = gzip(&[PackFile::new("package/a.js", b"first".to_vec())]).unwrap();
+        stream_tgz_to_pack_with_store_hint(&first, &path, "fp-a", true)
+            .await
+            .unwrap();
+
+        if detect_move_supported() {
+            // Moving the file invalidates all cached directory handles. A
+            // cleanup scan would immediately reopen the parent directory.
+            assert_eq!(thread_dir_cache_len(), 0);
+        }
+        assert!(has_valid_pack(&path, "fp-a").await);
+        let original = tokio_fs_ext::read(&path).await.unwrap();
+
+        // A second tab may have observed the store missing at the same time.
+        let second = gzip(&[PackFile::new("package/a.js", b"second".to_vec())]).unwrap();
+        stream_tgz_to_pack_with_store_hint(&second, &path, "fp-a", true)
+            .await
+            .unwrap();
+        assert_eq!(tokio_fs_ext::read(&path).await.unwrap(), original);
         let _ = tokio_fs_ext::remove_dir_all(base).await;
     }
 
