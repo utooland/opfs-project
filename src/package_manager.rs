@@ -860,7 +860,13 @@ async fn install_package_group_to_pack(
                     .acquire()
                     .await
                     .expect("extract semaphore closed");
-                pack::stream_tgz_to_pack(&bytes, &pack_path, &expected_fp).await
+                pack::stream_tgz_to_pack_with_store_hint(
+                    &bytes,
+                    &pack_path,
+                    &expected_fp,
+                    is_cold_store,
+                )
+                .await
             };
 
             // Explicit drop order: free tgz buffer BEFORE releasing byte budget permit.
