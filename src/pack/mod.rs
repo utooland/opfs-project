@@ -23,4 +23,6 @@ pub(crate) use cache::{
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
 pub(crate) use format::{pack_path_for_hash, pack_ref_path};
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
-pub(crate) use writer::{PackWriteError, adaptive_staging_bytes, stream_tgz_to_pack};
+pub(crate) use writer::{
+    PackWriteError, adaptive_staging_bytes, stream_tgz_to_pack, stream_tgz_to_pack_with_store_hint,
+};
