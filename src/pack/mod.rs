@@ -17,8 +17,8 @@ pub(crate) mod writer;
 
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
 pub(crate) use cache::{
-    DEFAULT_PACK_INDEX_CACHE_MAX_BYTES, DEFAULT_SMALL_PACK_CACHE_MAX_BYTES, PackCache,
-    has_valid_pack,
+    DEFAULT_PACK_INDEX_CACHE_MAX_BYTES, DEFAULT_SMALL_PACK_CACHE_MAX_BYTES, PackCache, PackStamp,
+    verify_install_pack,
 };
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
 pub(crate) use format::{pack_path_for_hash, pack_ref_path};

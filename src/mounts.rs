@@ -12,6 +12,7 @@ use wasm_bindgen::{JsCast, prelude::*};
 use wasm_bindgen_futures::{JsFuture, future_to_promise, spawn_local};
 
 use crate::fuse_fs::FuseLink;
+use crate::pack::PackStamp;
 use crate::pack::opfs_io::{opfs_err, write_with_parents};
 use crate::path_util::{absolutize, is_valid_lockfile_target, lexical_normalize};
 
@@ -120,10 +121,13 @@ impl Mount {
 }
 
 pub(crate) type Mounts = BTreeMap<String, Mount>;
+pub(crate) type PackStamps = BTreeMap<PathBuf, PackStamp>;
 
 #[derive(Default, Deserialize, Serialize)]
 pub(crate) struct Inventory {
     pub(crate) installed: Mounts,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) verified: PackStamps,
     #[serde(skip)]
     pub(crate) registry_only: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -159,6 +163,7 @@ impl Inventory {
         let legacy = read_record::<BTreeMap<String, PathBuf>>(&record_path(store, cwd, 1)).await?;
         Ok(legacy.map(|packs| Self {
             registry_only: true,
+            verified: PackStamps::new(),
             installed: packs
                 .into_iter()
                 .map(|(key, path)| (key, Mount::Pack(path)))
@@ -197,10 +202,22 @@ impl Inventory {
         self.save(store, cwd).await
     }
 
-    pub(crate) async fn commit(mut self, store: &Path, cwd: &Path) -> io::Result<()> {
+    pub(crate) async fn commit(
+        mut self,
+        store: &Path,
+        cwd: &Path,
+        verified: PackStamps,
+    ) -> io::Result<()> {
         if let Some(next) = self.pending.take() {
             self.installed = next;
-            self.save(store, cwd).await?;
+            self.verified = verified;
+            return self.save(store, cwd).await;
+        }
+        // The mounts are already committed. A failed hint refresh should
+        // only cost a full scan on the next install.
+        if self.verified != verified {
+            self.verified = verified;
+            let _ = self.save(store, cwd).await;
         }
         Ok(())
     }
@@ -335,7 +352,7 @@ mod tests {
         let mut record = Inventory::load(&store, cwd).await.unwrap().unwrap();
         assert_eq!(record.installed["node_modules/demo"], Mount::Pack(pack));
         record.begin(&store, cwd, Mounts::new()).await.unwrap();
-        record.commit(&store, cwd).await.unwrap();
+        record.commit(&store, cwd, PackStamps::new()).await.unwrap();
         let empty = Inventory::load(&store, cwd).await.unwrap().unwrap();
         assert!(empty.installed.is_empty() && empty.pending.is_none());
         let _ = tokio_fs_ext::remove_dir_all(cwd).await;
