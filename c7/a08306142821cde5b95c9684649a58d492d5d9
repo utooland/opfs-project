@@ -1,0 +1,44 @@
+README.md
+  s_6b917a29e6694c::t_3cb541235c5694 64-70
+tests/install_consistency.rs
+  s_6b917a29e6694c::t_681ff75b5d9343 647-675
+  s_6b917a29e6694c::t_71d2961218b34b 646
+src/mounts.rs
+  s_6b917a29e6694c::t_3d667a721a50ff 15,124,129-130,166,205-210,213-220,355
+src/pack/writer.rs
+  s_6b917a29e6694c::t_b9b103f3c08b8b 20,352-365,371,403-409,414,422-426,437,455,471,484,503-509,740
+  s_6b917a29e6694c::t_132f2460c302fa 626,1213,1251
+src/package_manager.rs
+  s_6b917a29e6694c::t_bafe6c9b9a0f2d 19,648-656,686-695,737-739,750,758,791,862,893,895,912,914,917-924,939,1101
+  s_6b917a29e6694c::t_b9b103f3c08b8b 20,672,859,901-905,907-911,940,945,1025,1039,1088
+src/pack/cache.rs
+  s_6b917a29e6694c::t_b9b103f3c08b8b 353,454-467,470-488,490-501,503-509,511-529,532-535,537-539,541-544,546-555,557-558,560-608
+  s_6b917a29e6694c::t_4a01928d61b666 339
+src/pack/mod.rs
+  s_6b917a29e6694c::t_b9b103f3c08b8b 20-21
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.3",
+  "base_commit_sha": "c7a08306142821cde5b95c9684649a58d492d5d9",
+  "prompts": {},
+  "sessions": {
+    "s_6b917a29e6694c": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2ca66-38f5-7b23-97f6-0748d2470a14",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "zoomdong <zoomdong@U-0K627Y2C-2335.local>"
+    }
+  },
+  "trace_turns": {
+    "t_132f2460c302fa": 12,
+    "t_3cb541235c5694": 12,
+    "t_3d667a721a50ff": 12,
+    "t_4a01928d61b666": 12,
+    "t_681ff75b5d9343": 12,
+    "t_b9b103f3c08b8b": 12,
+    "t_bafe6c9b9a0f2d": 12
+  }
+}
