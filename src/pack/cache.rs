@@ -336,7 +336,7 @@ async fn read_section_with_tail(
     }
 }
 
-const INDEX_VERIFY_CHUNK_BYTES: u64 = 256 * 1024;
+const VERIFY_CHUNK_BYTES: u64 = 256 * 1024;
 
 async fn hash_section_with_tail(
     pack_path: &Path,
@@ -350,7 +350,7 @@ async fn hash_section_with_tail(
     if let Some((p_start, p_end)) = prefix {
         let mut pos = p_start;
         while pos < p_end {
-            let chunk_end = (pos + INDEX_VERIFY_CHUNK_BYTES).min(p_end);
+            let chunk_end = (pos + VERIFY_CHUNK_BYTES).min(p_end);
             let chunk = read_exact_blob_range(pack_path, pos, chunk_end, probe_mode).await?;
             hasher.update(&chunk);
             pos = chunk_end;
@@ -451,88 +451,159 @@ async fn load_index_and_optional_payload(
     }
 }
 
-/// Fast structural validity check for warm `install()`: validates Trailer + Meta
-/// (`CRC32` + fingerprint) + Index `CRC32`, plus `payload_crc32` when the whole
-/// file fits inside the single 32 KiB tail read (`tail_start == 0`, zero extra I/O).
-///
-/// Larger packs (`> 32 KiB`) skip full-payload streaming on install to keep warm
-/// installs O(1) I/O per package; per-entry CRC32 verification and self-healing
-/// eviction run on `read_entry`.
-pub(crate) async fn has_valid_pack(pack_path: &Path, expected_fp: &str) -> bool {
-    let Ok(file) = open_pack_file_snapshot(pack_path, true).await else {
-        return false;
-    };
-    let file_size = file.size() as u64;
-    if file_size < PACK_TRAILER_LEN {
-        remove_thread_local_file_cache(pack_path);
-        return false;
+/// A hint for skipping the payload scan, never a substitute for validating the
+/// trailer, fingerprint, index and each entry as it is read.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct PackStamp {
+    size: u64,
+    modified_ms: u64,
+}
+
+impl PackStamp {
+    pub(crate) fn from_file(file: &web_sys::File) -> Self {
+        Self {
+            size: file.size() as u64,
+            modified_ms: file.last_modified() as u64,
+        }
     }
 
-    let tail_start = file_size.saturating_sub(PACK_TAIL_READ_BYTES);
-    let Ok(tail) = read_blob_range_resilient(pack_path, tail_start, file_size, true).await else {
-        return false;
-    };
-    let Ok(window) = TailWindow::new(&tail, tail_start, file_size) else {
-        remove_thread_local_file_cache(pack_path);
-        return false;
-    };
-    let Ok(bounds) = window.parse_trailer() else {
-        remove_thread_local_file_cache(pack_path);
-        return false;
-    };
-    let trailer_start = file_size - PACK_TRAILER_LEN;
+    pub(crate) fn reusable_at(self, now_ms: u64) -> bool {
+        // A second write in the same clock tick can have the same size and
+        // lastModified. Leave such a pack unrecorded until it can be rechecked.
+        self.size > PACK_TAIL_READ_BYTES && self.modified_ms != 0 && self.modified_ms < now_ms
+    }
 
-    let meta_result = if let Some(meta_slice) =
-        window.slice_if_covered(bounds.meta_offset, trailer_start)
+    async fn snapshot(path: &Path) -> Option<Self> {
+        let file = open_pack_file_snapshot(path, true).await.ok()?;
+        Some(Self::from_file(&file))
+    }
+}
+
+/// A competing writer can publish a file while we download its replacement.
+/// With no verified stamp, only reuse it after checking the entire payload.
+pub(crate) async fn has_valid_pack(pack_path: &Path, expected_fp: &str) -> bool {
+    verify_install_pack(pack_path, expected_fp, None)
+        .await
+        .is_some()
+}
+
+pub(crate) async fn verify_install_pack(
+    path: &Path,
+    expected_fp: &str,
+    previous: Option<&PackStamp>,
+) -> Option<PackStamp> {
+    // A previous File may belong to a different generation of the same path.
+    remove_thread_local_file_cache(path);
+    let stamp = PackStamp::snapshot(path).await?;
+    let unchanged = previous == Some(&stamp) && stamp.reusable_at(js_sys::Date::now() as u64);
+    if check_sections(path, expected_fp, stamp.size, unchanged)
+        .await
+        .is_err()
     {
-        decode_meta(meta_slice, bounds)
-    } else {
-        match read_section_with_tail(pack_path, &window, bounds.meta_offset, trailer_start, true)
-            .await
-        {
-            Ok(fetched) => decode_meta(&fetched, bounds),
-            Err(_) => {
-                remove_thread_local_file_cache(pack_path);
-                return false;
-            }
-        }
-    };
+        remove_thread_local_file_cache(path);
+        return None;
+    }
+    // A sliced read may recover from a stale File by reopening the path.
+    // Never carry a validation result over to a different generation.
+    (PackStamp::snapshot(path).await? == stamp).then_some(stamp)
+}
 
-    let Ok(meta) = meta_result else {
-        remove_thread_local_file_cache(pack_path);
-        return false;
+async fn check_sections(
+    path: &Path,
+    expected_fp: &str,
+    size: u64,
+    unchanged: bool,
+) -> io::Result<()> {
+    let trailer_start = size
+        .checked_sub(PACK_TRAILER_LEN)
+        .ok_or_else(|| Error::new(ErrorKind::InvalidData, "short pack trailer"))?;
+    let start = size.saturating_sub(PACK_TAIL_READ_BYTES);
+    let tail = read_exact_blob_range(path, start, size, true).await?;
+    let window = TailWindow::new(&tail, start, size)?;
+    let bounds = window.parse_trailer()?;
+    let meta = if let Some(slice) = window.slice_if_covered(bounds.meta_offset, trailer_start) {
+        decode_meta(slice, bounds)?
+    } else {
+        let bytes =
+            read_section_with_tail(path, &window, bounds.meta_offset, trailer_start, true).await?;
+        decode_meta(&bytes, bounds)?
     };
     if meta.fingerprint.as_ref() != expected_fp {
-        return false;
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            "pack fingerprint mismatch",
+        ));
     }
-
-    let Ok(index_crc) = hash_section_with_tail(
-        pack_path,
-        &window,
-        bounds.index_offset,
-        bounds.meta_offset,
-        true,
-    )
-    .await
-    else {
-        remove_thread_local_file_cache(pack_path);
-        return false;
-    };
+    let index_crc =
+        hash_section_with_tail(path, &window, bounds.index_offset, bounds.meta_offset, true)
+            .await?;
     if index_crc != bounds.index_crc32 {
-        remove_thread_local_file_cache(pack_path);
-        return false;
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            "pack index CRC32 mismatch",
+        ));
     }
-
-    if window.tail_start() == 0 {
-        let Some(payload_slice) = window.slice_if_covered(0, bounds.index_offset) else {
-            remove_thread_local_file_cache(pack_path);
-            return false;
-        };
-        if crc32fast::hash(payload_slice) != meta.payload_crc32 {
-            remove_thread_local_file_cache(pack_path);
-            return false;
-        }
+    // Small packs are already in the tail. For an unknown or changed large
+    // file, stream only the missing prefix in bounded chunks.
+    if !unchanged
+        && hash_section_with_tail(path, &window, 0, bounds.index_offset, true).await?
+            != meta.payload_crc32
+    {
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            "pack payload CRC32 mismatch",
+        ));
     }
+    Ok(())
+}
 
-    true
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::archive::{PackFile, gzip};
+    use crate::pack::stream_tgz_to_pack;
+    use wasm_bindgen_test::wasm_bindgen_test;
+
+    #[wasm_bindgen_test]
+    async fn warm_checks_still_validate_metadata_and_changed_payloads() {
+        let path = Path::new("/test_verified_pack/large.pack");
+        let _ = tokio_fs_ext::remove_file(path).await;
+        let tgz = gzip(&[PackFile::new("package/data", vec![7; 600 * 1024])]).unwrap();
+        let stamp = stream_tgz_to_pack(&tgz, path, "fp").await.unwrap().unwrap();
+        assert!(!stamp.reusable_at(stamp.modified_ms));
+        assert!(stamp.reusable_at(stamp.modified_ms + 1));
+        assert_eq!(
+            verify_install_pack(path, "fp", Some(&stamp)).await,
+            Some(stamp)
+        );
+        assert!(
+            verify_install_pack(path, "wrong", Some(&stamp))
+                .await
+                .is_none()
+        );
+
+        let mut bytes = tokio_fs_ext::read(path).await.unwrap();
+        // Same size, new timestamp. Keep all metadata and the entire tail intact.
+        wasmtimer::tokio::sleep(std::time::Duration::from_millis(5)).await;
+        bytes[16] ^= 1;
+        tokio_fs_ext::write(path, &bytes).await.unwrap();
+        assert!(
+            verify_install_pack(path, "fp", Some(&stamp))
+                .await
+                .is_none()
+        );
+        assert!(!has_valid_pack(path, "fp").await);
+
+        // Even a matching hint for an invalid index must not hide corruption.
+        bytes[16] ^= 1;
+        bytes[600 * 1024] ^= 1;
+        tokio_fs_ext::write(path, &bytes).await.unwrap();
+        remove_thread_local_file_cache(path);
+        let modified = PackStamp::snapshot(path).await.unwrap();
+        assert!(
+            verify_install_pack(path, "fp", Some(&modified))
+                .await
+                .is_none()
+        );
+    }
 }

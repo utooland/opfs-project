@@ -644,6 +644,36 @@ async fn reopened_workspace_routes_file_and_directory_operations_from_a_sibling(
 }
 
 #[wasm_bindgen_test]
+async fn reinstall_repairs_a_modified_large_pack_before_the_first_read() {
+    let p = setup("reinstall-large-pack", false).await;
+    let content = vec![b'x'; 256 * 1024];
+    let demo = archive(
+        &p,
+        "demo",
+        "1.0.0",
+        &[PackFile::new("package/index.js", content.clone())],
+    )
+    .await;
+    let tgz = p
+        .store()
+        .tgz_path("demo", demo["resolved"].as_str().unwrap());
+    let backup = tokio_fs_ext::read(&tgz).await.unwrap();
+    let packages = json!({"node_modules/demo": demo});
+    install(&p, packages.clone()).await;
+    let link = tokio_fs_ext::read_to_string(DEMO_LINK).await.unwrap();
+    let path = Path::new(link.trim());
+    let mut bytes = tokio_fs_ext::read(path).await.unwrap();
+    bytes[16] ^= 1; // Leave the size, trailer, index and tail intact.
+    tokio_fs_ext::write(path, &bytes).await.unwrap();
+
+    // Keep recovery offline by offering the original verified archive.
+    p.write(&tgz, &backup).await.unwrap();
+    let q = reopen(&p);
+    install(&q, packages).await;
+    assert_eq!(q.read(INDEX).await.unwrap().as_ref(), content);
+}
+
+#[wasm_bindgen_test]
 async fn reopened_relative_store_evicts_the_loaded_pack_or_its_parent() {
     for directory in [false, true] {
         let p = setup(&format!("reopen-store-{directory}"), true).await;

@@ -16,8 +16,8 @@ use tokio::sync::Semaphore;
 use crate::archive;
 use crate::error::OpfsError;
 use crate::fuse_fs::FuseFs;
-use crate::mounts::{Inventory, Mount, Mounts, lock_project};
-use crate::pack::{self, PackWriteError};
+use crate::mounts::{Inventory, Mount, Mounts, PackStamps, lock_project};
+use crate::pack::{self, PackStamp, PackWriteError};
 use crate::package_lock::{LockPackage, PackageLock};
 use crate::path_util::{
     absolutize, is_valid_lockfile_target, is_valid_package_name, lexical_normalize,
@@ -645,6 +645,15 @@ pub(crate) async fn install(
     let extract_sem = Semaphore::new(max_extracts);
     let byte_budget = ByteBudgetSemaphore::new(ctx.max_in_flight_bytes);
 
+    let mut inventory = load_install_inventory(
+        &cwd,
+        store.root(),
+        lock,
+        &plan,
+        is_cold_node_modules.then_some(root_nm.as_path()),
+    )
+    .await?;
+    let previous = &inventory.verified;
     let groups = std::mem::take(&mut plan.groups);
     let results: Vec<_> = stream::iter(groups.into_values().map(|group| {
         let download_sem = &download_sem;
@@ -660,6 +669,7 @@ pub(crate) async fn install(
                 extract_sem,
                 byte_budget,
                 is_cold_store,
+                previous,
                 group,
             )
             .await
@@ -673,15 +683,16 @@ pub(crate) async fn install(
     // publishing any new mounts. A failed install must keep the previous
     // workspace children and leave replacements detectable on the next retry.
     let ready = results.into_iter().collect::<Result<Vec<_>, _>>()?;
-    let mut current: Mounts = ready
-        .into_iter()
-        .flat_map(|(group, path)| {
-            group
-                .target_paths
-                .into_iter()
-                .map(move |dst| (dst, Mount::Pack(path.clone())))
-        })
-        .collect();
+    let mut current = Mounts::new();
+    let mut verified = PackStamps::new();
+    for (group, path, stamp) in ready {
+        for dst in group.target_paths {
+            current.insert(dst, Mount::Pack(path.clone()));
+        }
+        if let Some(stamp) = stamp {
+            verified.insert(path, stamp);
+        }
+    }
     current.extend(plan.workspace_links.iter().map(|link| {
         (
             link.target_path.clone(),
@@ -689,14 +700,6 @@ pub(crate) async fn install(
         )
     }));
 
-    let mut inventory = load_install_inventory(
-        &cwd,
-        store.root(),
-        lock,
-        &plan,
-        is_cold_node_modules.then_some(root_nm.as_path()),
-    )
-    .await?;
     inventory.begin(store.root(), &cwd, current).await?;
 
     // Bound the number of concurrent link writes even if one archive has
@@ -731,7 +734,9 @@ pub(crate) async fn install(
         .retired(store.root(), &cwd, &plan.active_abs_targets)
         .await?;
     prune_link_dirs(fuse, &cwd, retired, is_cold_node_modules).await?;
-    inventory.commit(store.root(), &cwd).await?;
+    let now = js_sys::Date::now() as u64;
+    verified.retain(|_, stamp| stamp.reusable_at(now));
+    inventory.commit(store.root(), &cwd, verified).await?;
     fuse.record_install(
         &cwd,
         store.root(),
@@ -742,11 +747,7 @@ pub(crate) async fn install(
     Ok(())
 }
 
-async fn resolve_existing_pack_ref(
-    ref_path: &Path,
-    expected_fp: &str,
-    cwd: &Path,
-) -> Option<PathBuf> {
+async fn resolve_existing_pack_ref(ref_path: &Path, cwd: &Path) -> Option<PathBuf> {
     let content = tokio_fs_ext::read_to_string(ref_path).await.ok()?;
     let line = content.lines().next()?.trim();
     if line.is_empty() {
@@ -754,12 +755,7 @@ async fn resolve_existing_pack_ref(
     }
     // Older references can contain a relative path. The cache and its
     // invalidation prefixes must use the same normalized absolute key.
-    let candidate = absolutize(Path::new(line), cwd);
-    if pack::has_valid_pack(&candidate, expected_fp).await {
-        Some(candidate)
-    } else {
-        None
-    }
+    Some(absolutize(Path::new(line), cwd))
 }
 
 /// Classify whether a download error is transient and worth retrying.
@@ -792,7 +788,7 @@ async fn try_migrate_legacy_tgz(
     group: &PackageGroup,
     expected_fp: &str,
     has_hash: bool,
-) -> Result<Option<PathBuf>, OpfsError> {
+) -> Result<Option<(PathBuf, Option<PackStamp>)>, OpfsError> {
     // Legacy `.tgz` files are keyed only by `(name, filename)` without registry origin.
     // Never bind an unverified legacy archive to a new registry's `.pack.ref`.
     if !has_hash {
@@ -860,10 +856,10 @@ async fn try_migrate_legacy_tgz(
     drop(mem_permit);
 
     match write_res {
-        Ok(()) => {
+        Ok(stamp) => {
             fuse.evict_pack(&pack_path);
             cleanup_legacy_store_artifacts(&legacy_tgz).await;
-            Ok(Some(pack_path))
+            Ok(Some((pack_path, stamp)))
         }
         Err(PackWriteError::Io(source)) => {
             tracing::warn!(
@@ -894,29 +890,38 @@ async fn prepare_package_group(
     extract_sem: &Semaphore,
     byte_budget: &ByteBudgetSemaphore,
     is_cold_store: bool,
+    previous: &PackStamps,
     group: PackageGroup,
-) -> Result<(PackageGroup, PathBuf), OpfsError> {
+) -> Result<(PackageGroup, PathBuf, Option<PackStamp>), OpfsError> {
     let expected_fp =
         archive::integrity_fingerprint(group.integrity.as_deref(), group.shasum.as_deref());
     let has_hash = expected_fp != "none";
     let ref_path = pack::pack_ref_path(store.root(), &group.name, &group.tgz_url)?;
 
-    let cached_pack = if has_hash {
+    // Skip per-package probes when the store was absent at install start.
+    // The writer still checks for a concurrent winner at publication.
+    let candidate = if is_cold_store {
+        None
+    } else if has_hash {
         let hash = archive::sig_md5(expected_fp.as_bytes());
-        let pack_path =
-            pack::pack_path_for_hash(store.root(), &group.name, &group.tgz_url, &hash[..16])?;
-        if pack::has_valid_pack(&pack_path, &expected_fp).await {
-            Some(pack_path)
-        } else {
-            None
-        }
+        Some(pack::pack_path_for_hash(
+            store.root(),
+            &group.name,
+            &group.tgz_url,
+            &hash[..16],
+        )?)
     } else {
-        resolve_existing_pack_ref(&ref_path, &expected_fp, cwd).await
+        resolve_existing_pack_ref(&ref_path, cwd).await
     };
 
-    let cached_or_migrated = if let Some(pack_path) = cached_pack {
-        Some(pack_path)
-    } else if !is_cold_store {
+    if let Some(path) = candidate
+        && let Some(stamp) =
+            pack::verify_install_pack(&path, &expected_fp, previous.get(&path)).await
+    {
+        return Ok((group, path, Some(stamp)));
+    }
+
+    let migrated = if !is_cold_store {
         try_migrate_legacy_tgz(
             store,
             fuse,
@@ -931,13 +936,13 @@ async fn prepare_package_group(
         None
     };
 
-    let final_pack_path = if let Some(pack_path) = cached_or_migrated {
-        pack_path
+    let (final_pack_path, stamp) = if let Some(pack) = migrated {
+        pack
     } else {
         // Single outer retry loop (eliminates 3x3=9 amplification).
         let max_attempts = store.download_retries().max(1);
         let mut last_err: Option<OpfsError> = None;
-        let mut written_path: Option<PathBuf> = None;
+        let mut written_pack = None;
 
         for attempt in 0..max_attempts {
             if attempt > 0 {
@@ -1017,7 +1022,7 @@ async fn prepare_package_group(
             drop(mem_permit);
 
             match write_res {
-                Ok(()) => {
+                Ok(stamp) => {
                     fuse.evict_pack(&pack_path);
                     if !has_hash {
                         // The pack writer already created the shared parent directory.
@@ -1031,7 +1036,7 @@ async fn prepare_package_group(
                                 ))
                             })?;
                     }
-                    written_path = Some(pack_path);
+                    written_pack = Some((pack_path, stamp));
                     break;
                 }
                 Err(PackWriteError::RejectedArchive(source)) => {
@@ -1080,7 +1085,7 @@ async fn prepare_package_group(
             }
         }
 
-        match written_path {
+        match written_pack {
             Some(p) => p,
             None => {
                 return Err(last_err.unwrap_or_else(|| {
@@ -1093,7 +1098,7 @@ async fn prepare_package_group(
         }
     };
 
-    Ok((group, final_pack_path))
+    Ok((group, final_pack_path, stamp))
 }
 
 #[cfg(test)]

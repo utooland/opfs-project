@@ -61,9 +61,13 @@ If an upgrade replaces a directory with a file, reads, listings and metadata
 queries below that file return `NotADirectory`. Local files remain on disk
 and become visible again when the mounted package exposes a directory there.
 
-On warm installs, archives larger than 32 KiB defer payload verification to
-individual file reads. If a read detects a persistent CRC mismatch, it evicts
-the damaged pack and returns an error. Reinstall before retrying that read.
+On warm installs, the installer checks the trailer, fingerprint and index of
+every archive. It checks the full payload for small archives and for large
+archives whose size or modification time changed or was never recorded.
+Unchanged archives larger than 32 KiB reuse the result of the previous check.
+Every file read still checks the entry CRC, including on filesystems where
+two writes can share a timestamp. A persistent mismatch evicts the damaged
+archive and returns an error. Reinstall before retrying that read.
 
 ## Updating dependencies
 
